@@ -1,0 +1,335 @@
+import os
+import io
+import time
+import zipfile
+import tempfile
+import threading
+import subprocess
+import asyncio
+import requests
+
+from config import MEU_USUARIO_ID, WEBHOOK_CHAT, PASTA_ATUAL
+import estado
+from discord_bot import enviar_pv
+
+
+def acao_capturar_telas(tela=None):
+    import mss
+    import mss.tools
+
+    imagens = []
+    with mss.mss() as sct:
+        telas = sct.monitors[1:] if len(sct.monitors) > 1 else sct.monitors
+
+        # Inverte a tela 1 com a tela 2
+        if len(telas) >= 2:
+            telas[0], telas[1] = telas[1], telas[0]
+
+        if tela is not None:
+            if tela < 1 or tela > len(telas):
+                raise ValueError(f"Tela {tela} não existe (disponíveis: 1 a {len(telas)}).")
+            alvo = [telas[tela - 1]]
+        else:
+            alvo = list(telas)
+
+        for idx, monitor in enumerate(alvo, start=1):
+            captura = sct.grab(monitor)
+            png_bytes = mss.tools.to_png(captura.rgb, captura.size)
+            nome_arquivo = "print.png" if len(alvo) == 1 else f"print_{idx}.png"
+            imagens.append((nome_arquivo, png_bytes))
+    return imagens
+
+
+def enviar_print_webhook(url_webhook, tela=None):
+    try:
+        imagens = acao_capturar_telas(tela=tela)
+        files = {
+            f"file{i}": (nome, dados, "image/png")
+            for i, (nome, dados) in enumerate(imagens)
+        }
+        payload = {"content": f"🖥️ **Captura por voz ({len(imagens)} tela(s)):**"}
+        requests.post(url_webhook, data=payload, files=files)
+        print(f"[Webhook] Print de {len(imagens)} tela(s) enviada.")
+    except Exception as e:
+        print(f"[ERRO Print Voz]: {e}")
+
+
+async def enviar_print_usuario(user_id, tela=None, canal_feedback=None):
+    import discord
+
+    try:
+        if user_id != MEU_USUARIO_ID and tela is None:
+            tela = 1
+
+        usuario = await estado.BOT_CLIENT.fetch_user(user_id)
+        imagens = acao_capturar_telas(tela=tela)
+        arquivos = [
+            discord.File(fp=io.BytesIO(dados), filename=nome)
+            for nome, dados in imagens
+        ]
+        cabecalho = "🖥️ **Captura de tela:**" if user_id == MEU_USUARIO_ID else "**print do okami:**"
+        await usuario.send(content=cabecalho, files=arquivos)
+
+        detalhe_tela = f" (tela {tela})" if tela else ""
+        print(f"[DM Print] Enviada{detalhe_tela} para {usuario.name} ({user_id}).")
+
+        if user_id != MEU_USUARIO_ID:
+            msg_ok = f"✅ Print{detalhe_tela} enviada na DM de **{usuario.name}**."
+            if canal_feedback:
+                await canal_feedback.send(msg_ok)
+            else:
+                enviar_pv(msg_ok)
+
+    except discord.Forbidden:
+        msg_erro = "❌ Não consegui mandar DM (a pessoa bloqueou DMs ou não divide nenhum servidor com o bot)."
+        print(f"[ERRO DM]: {msg_erro}")
+        if canal_feedback:
+            await canal_feedback.send(msg_erro)
+        else:
+            enviar_pv(msg_erro)
+    except Exception as e:
+        msg_erro = f"⚠️ Erro ao capturar/enviar print: `{e}`"
+        print(f"[ERRO DM Print]: {e}")
+        if canal_feedback:
+            await canal_feedback.send(msg_erro)
+        else:
+            enviar_pv(msg_erro)
+
+
+def acao_capturar_webcam():
+    import cv2
+
+    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+    if not cap.isOpened():
+        raise RuntimeError("Não foi possível acessar a webcam (pode estar em uso ou desconectada).")
+
+    try:
+        frame = None
+        for _ in range(10):
+            ret, temp = cap.read()
+            if ret:
+                frame = temp
+            time.sleep(0.05)
+
+        if frame is None:
+            raise RuntimeError("A webcam abriu, mas não retornou imagem.")
+
+        sucesso, buffer = cv2.imencode(".jpg", frame)
+        if not sucesso:
+            raise RuntimeError("Falha ao codificar a foto da webcam.")
+
+        return buffer.tobytes()
+    finally:
+        cap.release()
+
+
+async def processar_comando_camera(message):
+    import discord
+
+    if estado.CAMERA_LOCK is None:
+        estado.CAMERA_LOCK = asyncio.Lock()
+
+    try:
+        if message.author.id == MEU_USUARIO_ID:
+            foto_bytes = await asyncio.to_thread(acao_capturar_webcam)
+            arquivo = discord.File(fp=io.BytesIO(foto_bytes), filename="webcam.jpg")
+            await message.channel.send(content="📷 **Foto da webcam:**", file=arquivo)
+            return
+
+        async with estado.CAMERA_LOCK:
+            foto_bytes = await asyncio.to_thread(acao_capturar_webcam)
+
+            nome_agenda = next(
+                (nome.capitalize() for nome, uid in estado.CONTATOS.items() if uid == message.author.id),
+                message.author.display_name
+            )
+
+            aviso_contato = await message.channel.send("⏳ Aguardando autorização...")
+
+            eu = await estado.BOT_CLIENT.fetch_user(MEU_USUARIO_ID)
+            dm_dono = eu.dm_channel or await eu.create_dm()
+
+            arquivo_dono = discord.File(fp=io.BytesIO(foto_bytes), filename="webcam.jpg")
+            await dm_dono.send(
+                content=(
+                    f"📷 **{nome_agenda}** (`{message.author.name}`) pediu uma foto da câmera.\n"
+                    f"Posso mandar para essa pessoa? Responda **`s`** ou **`n`** *(expira em 60s)*:"
+                ),
+                file=arquivo_dono
+            )
+
+            def check_resposta(m):
+                return (
+                    m.author.id == MEU_USUARIO_ID
+                    and m.channel.id == dm_dono.id
+                    and m.content.strip().lower() in ("s", "n")
+                )
+
+            try:
+                resposta = await estado.BOT_CLIENT.wait_for("message", check=check_resposta, timeout=60.0)
+                decisao = resposta.content.strip().lower()
+
+                if decisao == "s":
+                    arquivo_contato = discord.File(fp=io.BytesIO(foto_bytes), filename="webcam.jpg")
+                    await message.channel.send(content="📷 **Foto da webcam:**", file=arquivo_contato)
+                    await aviso_contato.delete()
+                    await dm_dono.send(f"✅ Foto enviada para **{nome_agenda}**.")
+                else:
+                    await aviso_contato.edit(content="🚫 Pedido de câmera recusado.")
+                    await dm_dono.send(f"❌ Envio recusado para **{nome_agenda}**.")
+
+            except asyncio.TimeoutError:
+                await aviso_contato.edit(content="⌛ Tempo esgotado (sem resposta).")
+                await dm_dono.send(f"⌛ Tempo esgotado para o pedido de **{nome_agenda}** (foto não enviada).")
+
+    except Exception as e:
+        await message.channel.send(f"⚠️ Erro ao capturar webcam: `{e}`")
+
+
+async def enviar_camera_usuario(user_id):
+    import discord
+
+    try:
+        usuario = await estado.BOT_CLIENT.fetch_user(user_id)
+        foto_bytes = await asyncio.to_thread(acao_capturar_webcam)
+        arquivo = discord.File(fp=io.BytesIO(foto_bytes), filename="webcam.jpg")
+
+        cabecalho = "📷 **Foto da webcam:**" if user_id == MEU_USUARIO_ID else "**foto do okami:**"
+        await usuario.send(content=cabecalho, file=arquivo)
+
+        print(f"[DM Câmera] Enviada para {usuario.name} ({user_id}).")
+
+        if user_id != MEU_USUARIO_ID:
+            eu = await estado.BOT_CLIENT.fetch_user(MEU_USUARIO_ID)
+            arquivo_copia = discord.File(fp=io.BytesIO(foto_bytes), filename="webcam.jpg")
+            await eu.send(
+                content=f"✅ Foto da webcam enviada na DM de **{usuario.name}**:",
+                file=arquivo_copia
+            )
+
+    except discord.Forbidden:
+        enviar_pv("❌ Não consegui mandar DM (a pessoa bloqueou DMs ou não divide nenhum servidor com o bot).")
+    except Exception as e:
+        enviar_pv(f"⚠️ Erro ao capturar/enviar webcam: `{e}`")
+
+
+def acao_ler_clipboard():
+    from PIL import ImageGrab, Image
+    import tkinter as tk
+
+    conteudo = ImageGrab.grabclipboard()
+
+    if isinstance(conteudo, Image.Image):
+        buf = io.BytesIO()
+        conteudo.save(buf, format="PNG")
+        return "imagem", buf.getvalue()
+
+    if isinstance(conteudo, list) and conteudo:
+        caminhos_validos = [p for p in conteudo if os.path.isfile(p)]
+        if caminhos_validos:
+            return "arquivos", caminhos_validos
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        texto = root.clipboard_get()
+        if texto and texto.strip():
+            return "texto", texto
+    except tk.TclError:
+        pass
+    finally:
+        root.destroy()
+
+    return None, None
+
+
+async def enviar_clipboard_usuario(user_id):
+    import discord
+
+    try:
+        tipo, dados = await asyncio.to_thread(acao_ler_clipboard)
+
+        if not tipo:
+            enviar_pv("⚠️ A área de transferência está vazia ou contém um formato não suportado.")
+            return
+
+        usuario = await estado.BOT_CLIENT.fetch_user(user_id)
+        eh_proprio = (user_id == MEU_USUARIO_ID)
+
+        if tipo == "texto":
+            cabecalho = "📋 **Área de transferência:**\n" if eh_proprio else "**colado do okami:**\n"
+            if len(cabecalho) + len(dados) <= 2000:
+                await usuario.send(content=f"{cabecalho}{dados}")
+                if not eh_proprio:
+                    enviar_pv(f"✅enviado na DM de **{usuario.name}**:\n> {dados}")
+            else:
+                arquivo = discord.File(fp=io.BytesIO(dados.encode("utf-8")), filename="texto_colado.txt")
+                await usuario.send(content=cabecalho.strip(), file=arquivo)
+                if not eh_proprio:
+                    eu = await estado.BOT_CLIENT.fetch_user(MEU_USUARIO_ID)
+                    copia = discord.File(fp=io.BytesIO(dados.encode("utf-8")), filename="texto_colado.txt")
+                    await eu.send(content=f"✅enviado na DM de **{usuario.name}**:", file=copia)
+
+        elif tipo == "imagem":
+            cabecalho = "📋 **Imagem da área de transferência:**" if eh_proprio else "**imagem do okami:**"
+            arquivo = discord.File(fp=io.BytesIO(dados), filename="clipboard.png")
+            await usuario.send(content=cabecalho, file=arquivo)
+
+            if not eh_proprio:
+                eu = await estado.BOT_CLIENT.fetch_user(MEU_USUARIO_ID)
+                copia = discord.File(fp=io.BytesIO(dados), filename="clipboard.png")
+                await eu.send(content=f"✅ Imagem enviada na DM de **{usuario.name}**:", file=copia)
+
+        elif tipo == "arquivos":
+            cabecalho = f"📋 **Arquivo(s) colado(s) ({len(dados)}):**" if eh_proprio else "**arquivo(s) do okami:**"
+            arquivos_dest = [discord.File(p) for p in dados[:10]]
+            await usuario.send(content=cabecalho, files=arquivos_dest)
+
+            if not eh_proprio:
+                eu = await estado.BOT_CLIENT.fetch_user(MEU_USUARIO_ID)
+                arquivos_copia = [discord.File(p) for p in dados[:10]]
+                await eu.send(content=f"✅ Arquivo enviado na DM de **{usuario.name}**:", files=arquivos_copia)
+
+        print(f"[DM Colar] ({tipo}) Enviado para {usuario.name} ({user_id}).")
+
+    except discord.HTTPException as e:
+        enviar_pv(f"⚠️ Erro do Discord ao enviar (arquivo muito pesado?): `{e}`")
+    except discord.Forbidden:
+        enviar_pv("❌ Não consegui mandar DM (a pessoa bloqueou DMs ou não divide nenhum servidor com o bot).")
+    except Exception as e:
+        enviar_pv(f"⚠️ Erro ao colar conteúdo: `{e}`")
+
+def acao_copiar_oswaldo():
+    try:
+        zip_path = os.path.join(tempfile.gettempdir(), "oswaldo_org.zip")
+        if os.path.exists(zip_path):
+            os.remove(zip_path)
+
+        ignorados = {".git", "__pycache__", ".venv", "venv"}
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for raiz, dirs, arquivos in os.walk(PASTA_ATUAL):
+                dirs[:] = [d for d in dirs if d not in ignorados]
+                for arquivo in arquivos:
+                    if arquivo.endswith((".pyc", ".pyo")):
+                        continue
+                    caminho_completo = os.path.join(raiz, arquivo)
+                    caminho_relativo = os.path.relpath(caminho_completo, PASTA_ATUAL)
+                    zf.write(caminho_completo, caminho_relativo)
+
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", f'Set-Clipboard -Path "{zip_path}"'],
+            creationflags=0x08000000,
+            check=True
+        )
+
+        def _remover_temp():
+            try:
+                if os.path.exists(zip_path):
+                    os.remove(zip_path)
+            except Exception:
+                pass
+
+        threading.Timer(60.0, _remover_temp).start()
+        return "📦 **Pasta `oswaldo_org` compactada e copiada para a área de transferência!**"
+    except Exception as e:
+        return f"⚠️ Erro ao copiar Oswaldo: `{e}`"

@@ -1,0 +1,32 @@
+# ==========================================
+# CREDENCIAIS E DADOS PESSOAIS DO OSWALDO
+# ==========================================
+config.py
+config/
+.mnemosine/
+historico_contatos/
+
+# ==========================================
+# LOGS E ARQUIVOS TEMPORÁRIOS
+# ==========================================
+*.log
+oswaldo.log
+
+# ==========================================
+# PYTHON / CACHE / AMBIENTES VIRTUAIS
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.env
+
+# ==========================================
+# IDEs E SISTEMA (WINDOWS / VS CODE)
+# ==========================================
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

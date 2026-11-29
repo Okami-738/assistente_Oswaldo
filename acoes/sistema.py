@@ -1,0 +1,777 @@
+import os
+import sys
+import re
+import time
+import subprocess
+import ctypes
+from ctypes import wintypes
+
+from config import PASTA_ATUAL, carregar_programas
+
+
+def acao_abrir_programa(nome_falado):
+    nome_busca = nome_falado.strip().lower().rstrip("?.!")
+    programas = carregar_programas()
+
+    if not programas:
+        return "⚠️ O arquivo `programas.json` está vazio ou não foi encontrado."
+
+    caminho = programas.get(nome_busca)
+    nome_encontrado = nome_busca
+
+    if not caminho:
+        for chave, valor in programas.items():
+            if chave in nome_busca or nome_busca in chave:
+                caminho = valor
+                nome_encontrado = chave
+                break
+
+    if not caminho:
+        return f"⚠️ Programa **`{nome_busca}`** não encontrado"
+
+    try:
+        if os.path.exists(caminho) or re.match(r'^[a-zA-Z0-9_-]+:$', caminho):
+            os.startfile(caminho)
+        else:
+            subprocess.Popen(caminho, shell=True, creationflags=0x08000000)
+
+        print(f"[Sistema] Abrindo programa: {nome_encontrado} -> {caminho}")
+        return f" **Abrindo:** `{nome_encontrado}`"
+    except Exception as e:
+        return f"⚠️ Erro ao abrir **`{nome_encontrado}`**: `{e}`"
+
+
+def _medir_cpu_e_gpu_windows():
+    class FILETIME(ctypes.Structure):
+        _fields_ = [
+            ("dwLowDateTime", wintypes.DWORD),
+            ("dwHighDateTime", wintypes.DWORD),
+        ]
+
+    def _ler_cpu():
+        idle, kernel, user = FILETIME(), FILETIME(), FILETIME()
+        if not ctypes.windll.kernel32.GetSystemTimes(
+            ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)
+        ):
+            return None
+        to_int = lambda ft: (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+        return to_int(idle), to_int(kernel), to_int(user)
+
+    pdh = ctypes.windll.pdh
+    PDH_HQUERY = ctypes.c_void_p
+    PDH_HCOUNTER = ctypes.c_void_p
+    PDH_FMT_DOUBLE = 0x00000200
+    PDH_MORE_DATA = 0x800007D2
+
+    class PDH_FMT_COUNTERVALUE_DOUBLE(ctypes.Structure):
+        _fields_ = [
+            ("CStatus", wintypes.DWORD),
+            ("doubleValue", ctypes.c_double),
+        ]
+
+    class PDH_FMT_COUNTERVALUE_ITEM_W(ctypes.Structure):
+        _fields_ = [
+            ("szName", wintypes.LPWSTR),
+            ("FmtValue", PDH_FMT_COUNTERVALUE_DOUBLE),
+        ]
+
+    pdh.PdhOpenQueryW.argtypes = [wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(PDH_HQUERY)]
+    pdh.PdhOpenQueryW.restype = wintypes.DWORD
+    pdh.PdhAddEnglishCounterW.argtypes = [PDH_HQUERY, wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(PDH_HCOUNTER)]
+    pdh.PdhAddEnglishCounterW.restype = wintypes.DWORD
+    pdh.PdhCollectQueryData.argtypes = [PDH_HQUERY]
+    pdh.PdhCollectQueryData.restype = wintypes.DWORD
+    pdh.PdhGetFormattedCounterArrayW.argtypes = [
+        PDH_HCOUNTER, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p
+    ]
+    pdh.PdhGetFormattedCounterArrayW.restype = wintypes.DWORD
+    pdh.PdhCloseQuery.argtypes = [PDH_HQUERY]
+    pdh.PdhCloseQuery.restype = wintypes.DWORD
+
+    h_query = PDH_HQUERY()
+    h_counter = PDH_HCOUNTER()
+    gpu_ok = False
+
+    if pdh.PdhOpenQueryW(None, 0, ctypes.byref(h_query)) == 0:
+        if pdh.PdhAddEnglishCounterW(
+            h_query, r"\GPU Engine(*)\Utilization Percentage", 0, ctypes.byref(h_counter)
+        ) == 0:
+            if pdh.PdhCollectQueryData(h_query) == 0:
+                gpu_ok = True
+
+    cpu_t1 = _ler_cpu()
+    time.sleep(0.3)
+    cpu_t2 = _ler_cpu()
+
+    cpu_uso = None
+    if cpu_t1 and cpu_t2:
+        idle_diff = cpu_t2[0] - cpu_t1[0]
+        total_sys = (cpu_t2[1] - cpu_t1[1]) + (cpu_t2[2] - cpu_t1[2])
+        if total_sys > 0:
+            cpu_uso = max(0.0, min(100.0, ((total_sys - idle_diff) / total_sys) * 100.0))
+
+    gpu_uso = None
+    if gpu_ok:
+        try:
+            if pdh.PdhCollectQueryData(h_query) == 0:
+                buf_size = wintypes.DWORD(0)
+                item_count = wintypes.DWORD(0)
+                status = pdh.PdhGetFormattedCounterArrayW(
+                    h_counter, PDH_FMT_DOUBLE, ctypes.byref(buf_size), ctypes.byref(item_count), None
+                )
+                if status == PDH_MORE_DATA and buf_size.value > 0:
+                    raw_buf = ctypes.create_string_buffer(buf_size.value)
+                    status = pdh.PdhGetFormattedCounterArrayW(
+                        h_counter, PDH_FMT_DOUBLE, ctypes.byref(buf_size), ctypes.byref(item_count), raw_buf
+                    )
+                    if status == 0 and item_count.value > 0:
+                        items = ctypes.cast(raw_buf, ctypes.POINTER(PDH_FMT_COUNTERVALUE_ITEM_W))
+                        por_engine = {}
+                        total_geral = 0.0
+                        for i in range(item_count.value):
+                            item = items[i]
+                            if item.FmtValue.CStatus in (0, 1):
+                                val = item.FmtValue.doubleValue
+                                nome = item.szName or ""
+                                if "engtype_" in nome:
+                                    eng = nome.split("engtype_", 1)[1]
+                                    por_engine[eng] = por_engine.get(eng, 0.0) + val
+                                else:
+                                    total_geral += val
+                        if por_engine:
+                            gpu_uso = max(0.0, min(100.0, max(por_engine.values())))
+                        else:
+                            gpu_uso = max(0.0, min(100.0, total_geral))
+        except Exception as e:
+            print(f"[ERRO GPU PDH]: {e}")
+
+    if h_query:
+        pdh.PdhCloseQuery(h_query)
+
+    return cpu_uso, gpu_uso
+
+
+def _obter_temp_cpu_afterburner():
+    import mmap
+    import struct
+
+    for nome_mem in ("MAHMSharedMemory", r"Global\MAHMSharedMemory"):
+        try:
+            mm_h = mmap.mmap(-1, 32, nome_mem, access=mmap.ACCESS_READ)
+            hb = mm_h.read(32)
+            mm_h.close()
+
+            if hb[:4] != b"MHAM":
+                continue
+
+            _, _, h_size, n_entries, e_size, _, _, _ = struct.unpack("<5Ii2I", hb)
+            if n_entries == 0:
+                continue
+
+            mm = mmap.mmap(-1, h_size + n_entries * e_size, nome_mem, access=mmap.ACCESS_READ)
+            raw = mm.read(h_size + n_entries * e_size)
+            mm.close()
+
+            for i in range(n_entries):
+                chunk = raw[h_size + i * e_size : h_size + i * e_size + 1324]
+                if len(chunk) < 1324:
+                    break
+
+                src_n, src_u, loc_n, _, _, val, _, _, _, _, _ = struct.unpack(
+                    "<260s260s260s260s260s3f3I", chunk
+                )
+                nome_orig = src_n.split(b"\x00", 1)[0].decode("latin-1", errors="ignore").strip()
+                nome_loc = loc_n.split(b"\x00", 1)[0].decode("latin-1", errors="ignore").strip()
+                unidade = src_u.split(b"\x00", 1)[0].decode("latin-1", errors="ignore").strip().lower()
+
+                if abs(val) < 1e10 and 15 <= val <= 115:
+                    texto_busca = f"{nome_orig} {nome_loc}".lower()
+                    eh_cpu = any(k in texto_busca for k in ("cpu", "tctl", "tdie", "package", "processador"))
+                    eh_temp = ("temp" in texto_busca) or ("°c" in unidade) or (unidade == "c")
+                    ignorar = any(k in texto_busca for k in ("limit", "limite", "usage", "uso", "clock", "power"))
+
+                    if eh_cpu and eh_temp and not ignorar:
+                        return float(val)
+        except Exception:
+            continue
+
+    return None
+
+
+def acao_status_sistema():
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", wintypes.DWORD),
+            ("dwMemoryLoad", wintypes.DWORD),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("sullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    segundos_ligado = ctypes.windll.kernel32.GetTickCount64() // 1000
+    horas, resto = divmod(segundos_ligado, 3600)
+    minutos, _ = divmod(resto, 60)
+
+    mem = MEMORYSTATUSEX()
+    mem.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem))
+    ram_usada_gb = (mem.ullTotalPhys - mem.ullAvailPhys) / (1024 ** 3)
+    ram_total_gb = mem.ullTotalPhys / (1024 ** 3)
+
+    hwnd = ctypes.windll.user32.GetForegroundWindow()
+    tamanho = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+    buffer = ctypes.create_unicode_buffer(tamanho + 1)
+    ctypes.windll.user32.GetWindowTextW(hwnd, buffer, tamanho + 1)
+    janela_ativa = buffer.value.strip() or "Área de Trabalho"
+
+    cpu_uso, gpu_uso = _medir_cpu_e_gpu_windows()
+    temp_cpu = _obter_temp_cpu_afterburner()
+
+    cpu_str = f"`{cpu_uso:.0f}%`" if cpu_uso is not None else "`N/D`"
+    temp_cpu_str = f"`{temp_cpu:.0f}°C`" if temp_cpu is not None else "`N/D`"
+    gpu_str = f"`{gpu_uso:.0f}%`" if gpu_uso is not None else "`N/D`"
+
+    return (
+        f"🖥️ **Status do PC**\n"
+        f"⏱️ **Ligado há:** `{horas}h {minutos}m`\n"
+        f"⚙️ **CPU:** {cpu_str} | 🌡️ **Temp CPU:** {temp_cpu_str}\n"
+        f"🎮 **GPU:** {gpu_str} | 🧠 **RAM:** `{ram_usada_gb:.1f} / {ram_total_gb:.1f} GB`\n"
+        f"🪟 **Janela ativa:** `{janela_ativa}`"
+    )
+
+
+def acao_desligar():
+    print("[Sistema] Agendando desligamento em 16s.")
+    subprocess.Popen(["shutdown", "/s", "/t", "16"], creationflags=0x08000000)
+    return "🔌 **Desligando o PC em 10 segundos...** Use `cancelar` para abortar."
+
+
+def acao_cancelar_desligamento():
+    print("[Sistema] Desligamento cancelado.")
+    subprocess.Popen(["shutdown", "/a"], creationflags=0x08000000)
+    return "✅ **Desligamento cancelado!**"
+
+
+def acao_reiniciar():
+    print("[Sistema] Reiniciando processo...")
+    sys.stdout.flush()
+
+    script_path = os.path.join(PASTA_ATUAL, "main.pyw")
+
+    # Garante o uso do pythonw.exe (sem janela de console), mesmo se tiver sido iniciado pelo terminal
+    executavel = sys.executable
+    if executavel.lower().endswith("python.exe"):
+        pythonw = executavel[:-10] + "pythonw.exe"
+        if os.path.exists(pythonw):
+            executavel = pythonw
+
+    cmd = f'timeout /t 2 /nobreak > nul && start "" "{executavel}" "{script_path}"'
+    subprocess.Popen(
+        cmd,
+        shell=True,
+        cwd=PASTA_ATUAL,
+        creationflags=0x08000000
+    )
+    os._exit(0)
+
+
+def acao_modo_energia(modo):
+    GUID_ECONOMIA = "a1841308-3541-4fab-bc81-f71556f20b4a"
+
+    def _ativar(guid):
+        res = subprocess.run(
+            ["powercfg", "/setactive", guid],
+            capture_output=True,
+            creationflags=0x08000000
+        )
+        return res.returncode == 0
+
+    try:
+        res_lista = subprocess.run(
+            ["powercfg", "/list"],
+            capture_output=True,
+            creationflags=0x08000000
+        )
+        saida = (res_lista.stdout or b"").decode("cp850", errors="replace")
+        planos = re.findall(
+            r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+\((.+?)\)',
+            saida,
+            re.IGNORECASE
+        )
+
+        if modo == "economia":
+            guid_economia = next(
+                (g for g, nome in planos if "economia" in nome.lower() or "power saver" in nome.lower()),
+                GUID_ECONOMIA
+            )
+            if _ativar(guid_economia):
+                print(f"[Sistema] Energia: Economia de energia ({guid_economia})")
+                return "🔋 **Modo de energia:** `Economia de energia`"
+
+        elif modo == "desempenho":
+            guid_max = next(
+                (g for g, nome in planos if re.search(r'desempenho\s+m.ximo|ultimate', nome, re.IGNORECASE)),
+                None
+            )
+            if guid_max and _ativar(guid_max):
+                print(f"[Sistema] Energia: Desempenho Máximo ({guid_max})")
+                return "⚡ **Modo de energia:** `Desempenho Máximo`"
+
+            return "⚠️ Plano **Desempenho Máximo** não encontrado ou não pôde ser ativado."
+
+        return "⚠️ Não foi possível alterar o plano de energia."
+    except Exception as e:
+        return f"⚠️ Erro ao alterar modo de energia: `{e}`"
+
+
+def _formatar_ram(bytes_ram):
+    gb = bytes_ram / (1024 ** 3)
+    if gb >= 1.0:
+        return f"{gb:.2f} GB"
+    mb = bytes_ram / (1024 ** 2)
+    return f"{mb:.0f} MB"
+
+
+def _listar_processos_windows():
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_VM_READ = 0x0010
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    psapi = ctypes.windll.psapi
+
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    pid_para_exe = {}
+    ram_por_exe = {}
+
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == wintypes.HANDLE(-1).value:
+        return pid_para_exe, ram_por_exe
+
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+
+        if kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                pid = entry.th32ProcessID
+                exe = entry.szExeFile
+                exe_lower = exe.lower()
+                pid_para_exe[pid] = exe
+
+                h_proc = kernel32.OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid
+                )
+                if h_proc:
+                    try:
+                        pmc = PROCESS_MEMORY_COUNTERS()
+                        pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+                        if psapi.GetProcessMemoryInfo(h_proc, ctypes.byref(pmc), pmc.cb):
+                            ram_por_exe[exe_lower] = ram_por_exe.get(exe_lower, 0) + pmc.WorkingSetSize
+                    finally:
+                        kernel32.CloseHandle(h_proc)
+
+                if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(snap)
+
+    return pid_para_exe, ram_por_exe
+
+
+def _obter_pids_bandeja():
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+
+    WM_USER = 0x0400
+    TB_BUTTONCOUNT = WM_USER + 24
+    TB_GETBUTTON = WM_USER + 23
+    PROCESS_VM_OPERATION = 0x0008
+    PROCESS_VM_READ = 0x0010
+    MEM_COMMIT = 0x1000
+    MEM_RESERVE = 0x2000
+    MEM_RELEASE = 0x8000
+    PAGE_READWRITE = 0x04
+
+    class TBBUTTON64(ctypes.Structure):
+        _fields_ = [
+            ("iBitmap", ctypes.c_int),
+            ("idCommand", ctypes.c_int),
+            ("fsState", ctypes.c_ubyte),
+            ("fsStyle", ctypes.c_ubyte),
+            ("bReserved", ctypes.c_ubyte * 6),
+            ("dwData", ctypes.c_uint64),
+            ("iString", ctypes.c_int64),
+        ]
+
+    class TRAYDATA(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("uID", wintypes.UINT),
+            ("uCallbackMessage", wintypes.UINT),
+            ("Reserved", wintypes.DWORD * 2),
+            ("hIcon", wintypes.HICON),
+        ]
+
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.VirtualAllocEx.argtypes = [wintypes.HANDLE, wintypes.LPVOID, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD]
+    kernel32.VirtualAllocEx.restype = wintypes.LPVOID
+    kernel32.VirtualFreeEx.argtypes = [wintypes.HANDLE, wintypes.LPVOID, ctypes.c_size_t, wintypes.DWORD]
+    kernel32.ReadProcessMemory.argtypes = [wintypes.HANDLE, wintypes.LPCVOID, wintypes.LPVOID, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+
+    toolbars = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _buscar_toolbars(hwnd, _):
+        classe = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, classe, 64)
+        if classe.value == "ToolbarWindow32":
+            toolbars.append(hwnd)
+        return True
+
+    cb_toolbar = WNDENUMPROC(_buscar_toolbars)
+    for raiz_nome in ("Shell_TrayWnd", "NotifyIconOverflowWindow"):
+        raiz = user32.FindWindowW(raiz_nome, None)
+        if raiz:
+            user32.EnumChildWindows(raiz, cb_toolbar, 0)
+
+    pids = set()
+    for tb in toolbars:
+        exp_pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(tb, ctypes.byref(exp_pid))
+        if not exp_pid.value:
+            continue
+
+        h_exp = kernel32.OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ, False, exp_pid.value)
+        if not h_exp:
+            continue
+
+        remote_mem = None
+        try:
+            qtd = user32.SendMessageW(tb, TB_BUTTONCOUNT, 0, 0)
+            if qtd <= 0 or qtd > 200:
+                continue
+
+            tam_btn = ctypes.sizeof(TBBUTTON64)
+            remote_mem = kernel32.VirtualAllocEx(h_exp, None, tam_btn, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+            if not remote_mem:
+                continue
+
+            btn = TBBUTTON64()
+            tray = TRAYDATA()
+            lidos = ctypes.c_size_t(0)
+
+            for i in range(qtd):
+                user32.SendMessageW(tb, TB_GETBUTTON, i, remote_mem)
+                if kernel32.ReadProcessMemory(h_exp, remote_mem, ctypes.byref(btn), tam_btn, ctypes.byref(lidos)):
+                    if btn.dwData:
+                        if kernel32.ReadProcessMemory(h_exp, ctypes.c_void_p(btn.dwData), ctypes.byref(tray), ctypes.sizeof(TRAYDATA), ctypes.byref(lidos)):
+                            if tray.hwnd:
+                                app_pid = wintypes.DWORD(0)
+                                user32.GetWindowThreadProcessId(tray.hwnd, ctypes.byref(app_pid))
+                                if app_pid.value:
+                                    pids.add(app_pid.value)
+        finally:
+            if remote_mem:
+                kernel32.VirtualFreeEx(h_exp, remote_mem, 0, MEM_RELEASE)
+            kernel32.CloseHandle(h_exp)
+
+    return pids
+
+
+def _coletar_programas_abertos():
+    user32 = ctypes.windll.user32
+    dwmapi = ctypes.windll.dwmapi
+
+    GW_OWNER = 4
+    GWL_EXSTYLE = -20
+    WS_EX_TOOLWINDOW = 0x00000080
+    WS_EX_APPWINDOW = 0x00040000
+    DWMWA_CLOAKED = 14
+
+    get_window_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+    get_window_long.argtypes = [wintypes.HWND, ctypes.c_int]
+    get_window_long.restype = ctypes.c_ssize_t
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+
+    pid_para_exe, ram_por_exe = _listar_processos_windows()
+    meu_pid = os.getpid()
+
+    ignorados_sistema = {
+        "explorer.exe", "shellexperiencehost.exe", "searchhost.exe",
+        "startmenuexperiencehost.exe", "textinputhost.exe", "widgets.exe",
+        "lockapp.exe", "securityhealthsystray.exe", "ctfmon.exe",
+        "systemsettings.exe", "applicationframehost.exe",
+    }
+
+    visiveis_map = {}
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _resolver_uwp(hwnd_frame, pid_padrao):
+        pid_real = [pid_padrao]
+
+        def _cb_filho(h_child, _):
+            p = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(h_child, ctypes.byref(p))
+            if p.value and p.value != pid_padrao:
+                pid_real[0] = p.value
+                return False
+            return True
+
+        user32.EnumChildWindows(hwnd_frame, WNDENUMPROC(_cb_filho), 0)
+        return pid_real[0]
+
+    def _enum_visiveis(hwnd, _):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+
+        tam = user32.GetWindowTextLengthW(hwnd)
+        if tam <= 0:
+            return True
+
+        ex_style = get_window_long(hwnd, GWL_EXSTYLE)
+        if (ex_style & WS_EX_TOOLWINDOW) and not (ex_style & WS_EX_APPWINDOW):
+            return True
+
+        if user32.GetWindow(hwnd, GW_OWNER) and not (ex_style & WS_EX_APPWINDOW):
+            return True
+
+        cloaked = wintypes.DWORD(0)
+        if dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0:
+            if cloaked.value != 0:
+                return True
+
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value or pid.value == meu_pid:
+            return True
+
+        exe = pid_para_exe.get(pid.value, "")
+        if exe.lower() == "applicationframehost.exe":
+            pid_uwp = _resolver_uwp(hwnd, pid.value)
+            exe = pid_para_exe.get(pid_uwp, exe)
+
+        exe_lower = exe.lower()
+        if not exe_lower or exe_lower in ignorados_sistema:
+            return True
+
+        buf = ctypes.create_unicode_buffer(tam + 1)
+        user32.GetWindowTextW(hwnd, buf, tam + 1)
+        titulo = buf.value.strip()
+
+        if exe_lower not in visiveis_map:
+            nome_limpo = os.path.splitext(exe)[0]
+            if nome_limpo.islower():
+                nome_limpo = nome_limpo.capitalize()
+            visiveis_map[exe_lower] = {
+                "nome": nome_limpo,
+                "exe": exe,
+                "titulo": titulo,
+                "ram": ram_por_exe.get(exe_lower, 0),
+            }
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_enum_visiveis), 0)
+
+    bandeja_map = {}
+    for pid in _obter_pids_bandeja():
+        if pid == meu_pid:
+            continue
+        exe = pid_para_exe.get(pid, "")
+        exe_lower = exe.lower()
+        if not exe_lower or exe_lower in ignorados_sistema or exe_lower in visiveis_map:
+            continue
+
+        if exe_lower not in bandeja_map:
+            nome_limpo = os.path.splitext(exe)[0]
+            if nome_limpo.islower():
+                nome_limpo = nome_limpo.capitalize()
+            bandeja_map[exe_lower] = {
+                "nome": nome_limpo,
+                "exe": exe,
+                "titulo": "",
+                "ram": ram_por_exe.get(exe_lower, 0),
+            }
+
+    visiveis = sorted(visiveis_map.values(), key=lambda x: x["ram"], reverse=True)
+    bandeja = sorted(bandeja_map.values(), key=lambda x: x["ram"], reverse=True)
+    return visiveis, bandeja
+
+
+def acao_listar_abertos():
+    visiveis, bandeja = _coletar_programas_abertos()
+
+    if not visiveis and not bandeja:
+        return "📭 Nenhum programa aberto encontrado no momento."
+
+    linhas = ["🖥️ **Programas Abertos**"]
+
+    if visiveis:
+        linhas.append("\n🪟 **Janelas Visíveis:**")
+        for p in visiveis:
+            linhas.append(f"• `{p['nome']}` — **{_formatar_ram(p['ram'])}**")
+
+    if bandeja:
+        linhas.append("\n📥 **Ícones Ocultos (Bandeja):**")
+        for p in bandeja:
+            linhas.append(f"• `{p['nome']}` — **{_formatar_ram(p['ram'])}**")
+
+    resposta = "\n".join(linhas)
+    if len(resposta) > 1950:
+        resposta = resposta[:1950] + "\n..."
+    return resposta
+
+
+def acao_fechar_programa(nome_busca):
+    alvo = nome_busca.strip().lower().removesuffix(".exe").strip()
+    if not alvo:
+        return "⚠️ Informe o nome do programa. Ex: `!fechar opera`"
+
+    programas = carregar_programas()
+    if alvo in programas:
+        exes = re.findall(r'([^\\/"\s]+\.exe)', programas[alvo], re.IGNORECASE)
+        if exes:
+            alvo = os.path.splitext(exes[-1])[0].lower()
+
+    protegidos = {
+        "explorer", "svchost", "csrss", "wininit", "winlogon",
+        "dwm", "lsass", "services", "smss", "system", "registry",
+    }
+    if alvo in protegidos:
+        return f"🚫 Por segurança, não posso encerrar `{alvo}`."
+
+    helpers_para_principal = {
+        "steamwebhelper": "steam",
+    }
+    alvo = helpers_para_principal.get(alvo, alvo)
+
+    pid_para_exe, ram_por_exe = _listar_processos_windows()
+    meu_pid = os.getpid()
+    visiveis, bandeja = _coletar_programas_abertos()
+    todos_abertos = visiveis + bandeja
+
+    correspondencias = [
+        p for p in todos_abertos
+        if os.path.splitext(p["exe"])[0].lower() == alvo or p["nome"].lower() == alvo
+    ]
+
+    if not correspondencias:
+        for pid, exe in pid_para_exe.items():
+            if pid == meu_pid:
+                continue
+            base = os.path.splitext(exe)[0].lower()
+            if base == alvo and base not in protegidos:
+                correspondencias = [{
+                    "nome": os.path.splitext(exe)[0].capitalize(),
+                    "exe": exe,
+                    "titulo": "",
+                    "ram": ram_por_exe.get(exe.lower(), 0),
+                }]
+                break
+
+    if not correspondencias:
+        correspondencias = [
+            p for p in todos_abertos
+            if alvo in os.path.splitext(p["exe"])[0].lower()
+            or alvo in p["nome"].lower()
+            or (p["titulo"] and alvo in p["titulo"].lower())
+        ]
+
+    if not correspondencias:
+        exes_encontrados = {}
+        for pid, exe in pid_para_exe.items():
+            if pid == meu_pid:
+                continue
+            base = os.path.splitext(exe)[0].lower()
+            if base in protegidos:
+                continue
+            if alvo in base:
+                exes_encontrados[exe.lower()] = {
+                    "nome": os.path.splitext(exe)[0],
+                    "exe": exe,
+                    "titulo": "",
+                    "ram": ram_por_exe.get(exe.lower(), 0),
+                }
+        correspondencias = list(exes_encontrados.values())
+
+    if not correspondencias:
+        return f"⚠️ Nenhum programa encontrado para **`{nome_busca}`**."
+
+    if len(correspondencias) > 1:
+        nomes = ", ".join(f"`{p['nome']}`" for p in correspondencias)
+        return f"⚠️ Mais de um programa corresponde a **`{nome_busca}`**: {nomes}. Seja mais específico."
+
+    escolhido = correspondencias[0]
+    exe_alvo = escolhido["exe"]
+
+    base_escolhido = os.path.splitext(exe_alvo)[0].lower()
+    if base_escolhido in helpers_para_principal:
+        exe_alvo = f"{helpers_para_principal[base_escolhido]}.exe"
+        escolhido["nome"] = helpers_para_principal[base_escolhido].capitalize()
+
+    pids_fechar = [
+        str(pid) for pid, exe in pid_para_exe.items()
+        if exe.lower() == exe_alvo.lower() and pid != meu_pid
+    ]
+
+    if not pids_fechar:
+        return f"⚠️ Não foi possível encerrar **`{escolhido['nome']}`**."
+
+    cmd = ["taskkill", "/F", "/T"]
+    for pid_str in pids_fechar:
+        cmd.extend(["/PID", pid_str])
+
+    res = subprocess.run(cmd, capture_output=True, creationflags=0x08000000)
+    if res.returncode == 0:
+        ram_total = escolhido["ram"]
+        for helper, principal in helpers_para_principal.items():
+            if principal == os.path.splitext(exe_alvo)[0].lower():
+                ram_total += ram_por_exe.get(f"{helper}.exe", 0)
+
+        print(f"[Sistema] Programa encerrado: {exe_alvo}")
+        return f"✅ **Fechado:** `{escolhido['nome']}` *(RAM liberada: {_formatar_ram(ram_total)})*"
+
+    erro = (res.stderr or res.stdout or b"").decode("cp850", errors="replace").strip()
+    return f"⚠️ Não consegui fechar **`{escolhido['nome']}`**: `{erro}`"

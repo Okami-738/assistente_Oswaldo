@@ -1,0 +1,453 @@
+import os
+import re
+import io
+import time
+import threading
+import asyncio
+from datetime import datetime
+
+from config import (
+    DISCORD_BOT_TOKEN,
+    MEU_USUARIO_ID,
+    MEU_SERVIDOR_ID,
+    PASTA_HISTORICO,
+    carregar_agenda,
+    carregar_programas,
+)
+import estado
+
+
+async def _enviar_pv_async(mensagem):
+    for _ in range(20):
+        if estado.BOT_CLIENT and estado.BOT_CLIENT.is_ready():
+            break
+        await asyncio.sleep(0.5)
+
+    try:
+        if estado.MEU_USER_CACHE is None:
+            estado.MEU_USER_CACHE = await estado.BOT_CLIENT.fetch_user(MEU_USUARIO_ID)
+        await estado.MEU_USER_CACHE.send(mensagem)
+        print(f"[PV] Enviado: {mensagem}")
+    except Exception as e:
+        print(f"[ERRO PV]: {e}")
+
+
+def enviar_pv(mensagem, aguardar=False):
+    for _ in range(20):
+        if estado.BOT_LOOP and estado.BOT_CLIENT and estado.BOT_CLIENT.is_ready():
+            break
+        time.sleep(0.5)
+
+    if estado.BOT_LOOP:
+        futuro = asyncio.run_coroutine_threadsafe(_enviar_pv_async(mensagem), estado.BOT_LOOP)
+        if aguardar:
+            try:
+                futuro.result(timeout=4)
+            except Exception:
+                pass
+
+
+def registrar_mensagem_contato(nome_contato, user_id, username, origem, conteudo, anexos):
+    os.makedirs(PASTA_HISTORICO, exist_ok=True)
+
+    nome_seguro = re.sub(r'[\\/*?:"<>|]', "_", nome_contato.strip().lower()) or str(user_id)
+    caminho_arquivo = os.path.join(PASTA_HISTORICO, f"{nome_seguro}.txt")
+
+    data_hora = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    linhas = [f"[{data_hora}] ({origem}) {username}:"]
+
+    if conteudo:
+        linhas.append(f"  Texto: {conteudo}")
+    if anexos:
+        linhas.append(f"  Anexos: {', '.join(anexos)}")
+    if not conteudo and not anexos:
+        linhas.append("  [Mensagem sem texto ou anexo]")
+
+    bloco = "\n".join(linhas) + "\n" + ("-" * 50) + "\n"
+
+    with estado.lock_historico:
+        with open(caminho_arquivo, "a", encoding="utf-8") as f:
+            f.write(bloco)
+
+
+async def limpar_pv_usuario(user_id=MEU_USUARIO_ID, limite=100, ignorar_id=None):
+    try:
+        usuario = await estado.BOT_CLIENT.fetch_user(user_id)
+        canal_dm = usuario.dm_channel or await usuario.create_dm()
+
+        apagadas = 0
+        async for msg in canal_dm.history(limit=limite):
+            if msg.author.id == estado.BOT_CLIENT.user.id and msg.id != ignorar_id:
+                await msg.delete()
+                apagadas += 1
+                await asyncio.sleep(0.35)
+
+        return apagadas
+    except Exception as e:
+        print(f"[ERRO Limpar PV]: {e}")
+        return -1
+
+
+async def apagar_ultima_mensagem_canal(canal):
+    async for msg in canal.history(limit=50):
+        if msg.author.id == estado.BOT_CLIENT.user.id:
+            await msg.delete()
+            return True
+    return False
+
+
+async def resolver_contato_letra(letra, canal_feedback):
+    letra = letra.lower()
+    correspondencias = [
+        (nome, uid) for nome, uid in estado.CONTATOS.items()
+        if nome.lower().startswith(letra)
+    ]
+
+    if not correspondencias:
+        await canal_feedback.send(f"⚠️ Nenhum contato encontrado começando com **`{letra.upper()}`**.")
+        return None, None
+
+    if len(correspondencias) > 1:
+        nomes = ", ".join(f"**{n.capitalize()}**" for n, _ in correspondencias)
+        await canal_feedback.send(f"⚠️ Mais de um contato começa com **`{letra.upper()}`**: {nomes}.")
+        return None, None
+
+    return correspondencias[0]
+
+
+async def apagar_ultima_mensagem_contato(letra, canal_feedback):
+    nome_contato, user_id = await resolver_contato_letra(letra, canal_feedback)
+    if not user_id:
+        return
+
+    try:
+        usuario = await estado.BOT_CLIENT.fetch_user(user_id)
+        canal_dm = usuario.dm_channel or await usuario.create_dm()
+        apagou = await apagar_ultima_mensagem_canal(canal_dm)
+
+        if apagou:
+            await canal_feedback.send(
+                f"🗑️ Última mensagem apagada na DM de **{nome_contato.capitalize()}**.",
+                delete_after=5
+            )
+        else:
+            await canal_feedback.send(
+                f"⚠️ Nenhuma mensagem recente minha encontrada na DM de **{nome_contato.capitalize()}**."
+            )
+    except Exception as e:
+        await canal_feedback.send(f"⚠️ Erro ao apagar mensagem: `{e}`")
+
+
+async def limpar_conversa_contato(letra, canal_feedback):
+    nome_contato, user_id = await resolver_contato_letra(letra, canal_feedback)
+    if not user_id:
+        return
+    usuario = await estado.BOT_CLIENT.fetch_user(user_id)
+    aviso = await canal_feedback.send(f"🧹 **Limpando conversa com {usuario.name}...**")
+    total = await limpar_pv_usuario(user_id=user_id, limite=100, ignorar_id=aviso.id)
+
+    if total >= 0:
+        await aviso.edit(
+            content=f"✅ **{total} mensagem(ns)** apagada(s) na DM de **{usuario.name}**."
+        )
+    else:
+        await aviso.edit(
+            content=f"⚠️ Não foi possível limpar a DM de **{usuario.name}**."
+        )
+
+
+async def enviar_mensagem_contato(letra, texto_msg, canal_feedback):
+    import discord
+
+    letra = letra.lower()
+    correspondencias = [
+        (nome, uid) for nome, uid in estado.CONTATOS.items()
+        if nome.lower().startswith(letra)
+    ]
+
+    if not correspondencias:
+        await canal_feedback.send(f"⚠️ Nenhum contato encontrado começando com **`{letra.upper()}`**.")
+        return
+
+    if len(correspondencias) > 1:
+        nomes = ", ".join(f"**{n.capitalize()}**" for n, _ in correspondencias)
+        await canal_feedback.send(f"⚠️ Mais de um contato começa com **`{letra.upper()}`**: {nomes}.")
+        return
+
+    nome_contato, user_id = correspondencias[0]
+
+    try:
+        usuario = await estado.BOT_CLIENT.fetch_user(user_id)
+        await usuario.send(texto_msg)
+        await canal_feedback.send(f"✅ Mensagem enviada para **{nome_contato.capitalize()}**:\n> {texto_msg}")
+        print(f"[DM Enviada] Para {nome_contato} ({user_id}): {texto_msg}")
+    except discord.Forbidden:
+        await canal_feedback.send(f"❌ Não consegui enviar DM para **{nome_contato.capitalize()}** (DMs bloqueadas ou sem servidor em comum).")
+    except Exception as e:
+        await canal_feedback.send(f"⚠️ Erro ao enviar mensagem: `{e}`")
+
+
+def iniciar_bot_discord():
+    import discord
+    from acoes.captura import (
+        acao_capturar_telas,
+        enviar_print_usuario,
+        processar_comando_camera,
+        acao_copiar_oswaldo,
+    )
+    from acoes.ia_utils import (
+        obter_previsao,
+        processar_comando_situacao,
+        acao_traduzir,
+    )
+    from acoes.midia import (
+        acao_tocar_spotify,
+        acao_assistir_youtube,
+    )
+    from acoes.sistema import (
+        acao_desligar,
+        acao_cancelar_desligamento,
+        acao_reiniciar,
+        acao_abrir_programa,
+        acao_fechar_programa,
+        acao_listar_abertos,
+        acao_status_sistema,
+    )
+
+    print("[Bot Discord] Iniciando conexão...")
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    intents = discord.Intents.default()
+    intents.message_content = True
+    client = discord.Client(intents=intents)
+
+    estado.BOT_CLIENT = client
+    estado.BOT_LOOP = loop
+
+    @client.event
+    async def on_ready():
+        print(f"[Bot Discord] Online como {client.user}")
+        await _enviar_pv_async("✅ **Oswaldo iniciado**")
+
+    @client.event
+    async def on_message(message):
+        if message.author.bot:
+            return
+        estado.CONTATOS, estado.CIDADES_CONTATOS = carregar_agenda()
+
+        eh_dono = (message.author.id == MEU_USUARIO_ID)
+        eh_contato = (message.author.id in estado.CONTATOS.values())
+
+        if not (eh_dono or eh_contato):
+            return
+
+        if message.guild is not None and MEU_SERVIDOR_ID and message.guild.id != MEU_SERVIDOR_ID:
+            return
+
+        if eh_contato and not eh_dono:
+            nome_contato = next(
+                (nome for nome, uid in estado.CONTATOS.items() if uid == message.author.id),
+                message.author.name
+            )
+            origem = "DM" if message.guild is None else f"{message.guild.name} #{message.channel.name}"
+            anexos = [att.url for att in message.attachments]
+
+            await asyncio.to_thread(
+                registrar_mensagem_contato,
+                nome_contato,
+                message.author.id,
+                message.author.name,
+                origem,
+                message.content.strip(),
+                anexos
+            )
+
+        comando = message.content.strip().lower()
+
+        if comando == "!limpar":
+            aviso = await message.channel.send("🧹 **Limpando conversa...**")
+            total = await limpar_pv_usuario(user_id=message.author.id, limite=100, ignorar_id=aviso.id)
+
+            if eh_dono and message.guild is not None:
+                await message.channel.purge(limit=100)
+                await message.channel.send(
+                    f"✅ **{total} mensagem(ns)** apagada(s) do PV e canal limpo.",
+                    delete_after=5
+                )
+            else:
+                await aviso.edit(
+                    content=f"✅ **{total} mensagem(ns)** minha(s) apagada(s) da nossa conversa.",
+                    delete_after=5
+                )
+            return
+
+        if comando == "!camera" or (comando == "camera" and message.guild is None):
+            if not estado.CAMERA_ATIVA:
+                await message.channel.send("🚫 vai tomar no cu porra")
+                return
+            await processar_comando_camera(message)
+            return
+
+        if comando in ("!previsao", "!previsão", "!previsao amanha", "!previsão amanhã", "!previsao amanhã", "!previsão amanha"):
+            eh_amanha = "amanh" in comando
+            resposta = await asyncio.to_thread(
+                obter_previsao,
+                eh_amanha,
+                message.author.id,
+                message.author.display_name
+            )
+            await message.channel.send(resposta)
+            return
+
+        if comando in ("!situacao", "!situação", "ver minha situacao", "ver minha situação"):
+            if not estado.CAMERA_ATIVA:
+                await message.channel.send("🚫 A câmera está desativada no momento.")
+                return
+            await processar_comando_situacao(message)
+            return
+
+        # Daqui para baixo, APENAS você pode executar os comandos
+        if not eh_dono:
+            return
+
+        if comando in ("!camera off", "!camera desativar"):
+            estado.CAMERA_ATIVA = False
+            await message.channel.send("🔒 Comando `!camera` **desativado**.")
+
+        elif comando in ("!camera on", "!camera ativar"):
+            estado.CAMERA_ATIVA = True
+            await message.channel.send("🔓 Comando `!camera` **ativado**.")
+
+        elif comando == "!desligar":
+            await message.channel.send(acao_desligar())
+
+        if comando == "!apagar":
+            apagou = await apagar_ultima_mensagem_canal(message.channel)
+            if apagou:
+                await message.channel.send("🗑️ Última mensagem apagada.", delete_after=4)
+            else:
+                await message.channel.send("⚠️ Nenhuma mensagem recente minha encontrada aqui.", delete_after=4)
+            return
+
+        match_apagar = re.match(r'^!apagar-([a-zA-Z])$', comando)
+        if match_apagar:
+            await apagar_ultima_mensagem_contato(match_apagar.group(1), message.channel)
+            return
+
+        match_limpar = re.match(r'^!limpar-([a-zA-Z])$', comando)
+        if match_limpar:
+            await limpar_conversa_contato(match_limpar.group(1), message.channel)
+            return
+
+        elif comando.startswith(("!ouvir ", "!tocar ")):
+            partes = message.content.strip().split(maxsplit=1)
+            if len(partes) < 2 or not partes[1].strip():
+                await message.channel.send("⚠️ Uso correto: `!ouvir <nome da música>`")
+                return
+
+            musica = partes[1].strip()
+            threading.Thread(
+                target=acao_tocar_spotify,
+                args=(musica,),
+                daemon=True
+            ).start()
+            await message.channel.send(f"🎵 **Tocando no Spotify:** `{musica}`")
+
+        elif comando.startswith("!watch "):
+            partes = message.content.strip().split(maxsplit=1)
+            if len(partes) < 2 or not partes[1].strip():
+                await message.channel.send("⚠️ Uso correto: `!watch <link do vídeo>`")
+                return
+
+            url = partes[1].strip("<>").strip()
+            if "youtube.com" not in url.lower() and "youtu.be" not in url.lower():
+                await message.channel.send("⚠️ Envie um link válido do YouTube.")
+                return
+
+            threading.Thread(
+                target=acao_assistir_youtube,
+                args=(url,),
+                daemon=True
+            ).start()
+            await message.channel.send("**Abrindo vídeo...**")
+
+        elif comando == "!cancelar":
+            await message.channel.send(acao_cancelar_desligamento())
+
+        elif comando.startswith("!abrir"):
+            partes = message.content.strip().split(maxsplit=1)
+            if len(partes) < 2 or not partes[1].strip():
+                programas = carregar_programas()
+                lista = ", ".join(f"`{k}`" for k in programas.keys()) or "nenhum"
+                await message.channel.send(f"⚠️ Uso: `!abrir <programa>`\n**Cadastrados:** {lista}")
+                return
+
+            programa = partes[1].strip()
+            resposta = await asyncio.to_thread(acao_abrir_programa, programa)
+            await message.channel.send(resposta)
+
+        match_msg = re.match(r'^!msg-([a-zA-Z])\s+(.+)$', message.content.strip(), flags=re.DOTALL)
+        if match_msg:
+            letra = match_msg.group(1)
+            texto_msg = match_msg.group(2).strip()
+            await enviar_mensagem_contato(letra, texto_msg, message.channel)
+            return
+
+        elif comando == "!print":
+            try:
+                imagens = acao_capturar_telas()
+                arquivos = [
+                    discord.File(fp=io.BytesIO(dados), filename=nome)
+                    for nome, dados in imagens
+                ]
+                await message.channel.send(
+                    content=f"🖥️ **Captura de {len(arquivos)} tela(s):**",
+                    files=arquivos
+                )
+            except Exception as e:
+                await message.channel.send(f"⚠️ Erro ao capturar tela: `{e}`")
+
+        elif comando.startswith("!print "):
+            alvo = comando.replace("!print ", "", 1).strip()
+            user_id = estado.CONTATOS.get(alvo) or (int(alvo) if alvo.isdigit() else None)
+            if not user_id:
+                await message.channel.send(f"⚠️ Contato `{alvo}` não encontrado na agenda.")
+                return
+            await enviar_print_usuario(user_id, canal_feedback=message.channel)
+
+        elif comando == "!reiniciar":
+            await message.channel.send("🔄 **Reiniciando...**")
+            acao_reiniciar()
+
+        elif comando == "!abertos":
+            resposta = await asyncio.to_thread(acao_listar_abertos)
+            await message.channel.send(resposta)
+
+        elif comando.startswith("!fechar"):
+            partes = message.content.strip().split(maxsplit=1)
+            if len(partes) < 2 or not partes[1].strip():
+                await message.channel.send("⚠️ Uso correto: `!fechar <nome do programa>`")
+                return
+
+            alvo = partes[1].strip()
+            resposta = await asyncio.to_thread(acao_fechar_programa, alvo)
+            await message.channel.send(resposta)
+
+        elif comando == "!status":
+            resposta = await asyncio.to_thread(acao_status_sistema)
+            await message.channel.send(resposta)
+
+        elif comando == "!traduzir" or comando.startswith("!traduzir "):
+            partes = message.content.strip().split(maxsplit=1)
+            texto_alvo = partes[1] if len(partes) > 1 else None
+            resposta = await asyncio.to_thread(acao_traduzir, texto_alvo)
+            await message.channel.send(resposta)
+        elif comando == "!copiar oswaldo":
+            resposta = await asyncio.to_thread(acao_copiar_oswaldo)
+            await message.channel.send(resposta)
+
+    try:
+        loop.run_until_complete(client.start(DISCORD_BOT_TOKEN))
+    except Exception as e:
+        print(f"[ERRO Bot Discord]: {e}")
