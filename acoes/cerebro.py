@@ -51,14 +51,20 @@ Regras:
 - Responda preferencialmente em 1 a 3 frases.
 - Use no máximo 60 palavras, salvo quando o usuário pedir detalhes.
 - Sempre termine o raciocínio antes de atingir o limite de resposta.
+
+Limitações (OBRIGATÓRIO):
+- Você NÃO consegue enviar mensagens, DMs ou recados para outras pessoas por conta própria — você só responde aqui na conversa atual.
+- Se alguém pedir para você mandar mensagem, avisar, chamar ou falar com outra pessoa (inclusive com o Okami/Gustavo), diga de forma fofa e sincera que não consegue enviar mensagens para os outros.
+- Nunca finja que enviou uma mensagem ou que vai avisar alguém.
 """
 
 PROMPT_SINTESE_MEMORIA = """
 Você gerencia o arquivo de memória de longo prazo do assistente Oswaldo.
-Analise a última interação e decida se alguma informação nova, importante e duradoura foi revelada sobre alguma das pessoas listadas.
+Analise a última interação (tanto a mensagem recebida quanto a resposta do Oswaldo) e decida se alguma informação nova, importante e duradoura foi revelada sobre alguma das pessoas listadas.
 
 O que VALE salvar:
-- Nome real, apelidos, idade, cidade/localização, profissão, estudos, rotina, características marcantes.
+- Nome real, apelidos, formas de chamar alguém ou combinados feitos na conversa (ex: "hoffmann pediu para chamar Okami/Gustavo de Panguão").
+- Idade, cidade/localização, profissão, estudos, rotina, características marcantes.
 - Gostos, preferências, hobbies, jogos/músicas/comidas favoritos ou coisas que não gosta.
 - Projetos, metas, relacionamentos, animais de estimação, fatos relevantes sobre a pessoa.
 - Preferências de como gosta de ser tratada ou respondida.
@@ -68,9 +74,10 @@ O que NÃO salvar:
 - Suposições que não foram afirmadas claramente.
 
 Regras de atribuição (MUITO IMPORTANTE):
-- Use EXATAMENTE o nome da pessoa (chave exata da lista recebida).
+- Use EXATAMENTE a chave da pessoa conforme a lista recebida.
 - Se quem falou disse algo em primeira pessoa ("eu...", "moro em...", "gosto de...") ou falou sobre si mesmo, adicione na chave de QUEM FALOU.
-- Só adicione na chave de OUTRO contato se a mensagem citar claramente esse outro contato pelo nome.
+- Se um contato falar "ele", "seu dono", "o Gustavo" ou "o Okami" (sem citar outro contato pelo nome), está se referindo a "Okami / Gustavo": salve o fato na chave "Okami / Gustavo" mencionando quem deu a informação/apelido quando fizer sentido (ex: "Apelido dado por hoffmann: Panguão").
+- adicione na chave de outro contato se a mensagem citar esse outro contato pelo nome.
 - Retorne APENAS os fatos NOVOS para adicionar em "adicionar" (NÃO repita fatos que já estão salvos).
 - Só preencha "remover" se um fato antigo tiver sido explicitamente corrigido ou contradito pelo novo (ex: mudou de cidade).
 
@@ -78,7 +85,7 @@ Formato de saída (APENAS JSON válido, sem texto fora do JSON):
 - Se nada novo precisar ser salvo:
   {"adicionar": {}, "remover": {}}
 - Se houver novidades:
-  {"adicionar": {"Nome Exato": ["fato novo 1"]}, "remover": {}}
+  {"adicionar": {"Chave Exata": ["fato novo 1"]}, "remover": {}}
 """
 
 
@@ -139,17 +146,25 @@ def _montar_prompt_sistema(user_id, nome_pessoa):
     else:
         blocos.append(f"Memória sobre {nome_exibicao}: nenhuma informação salva ainda.")
 
-    if eh_dono:
-        outros = []
-        for uid_str, dados in memorias.items():
-            if uid_str == chave_atual:
-                continue
-            fatos_outro = dados.get("fatos", [])
-            if fatos_outro:
-                nome_outro = dados.get("nome", uid_str)
-                outros.append(f"- {nome_outro}: " + "; ".join(fatos_outro))
-        if outros:
-            blocos.append("Memórias sobre seus contatos:\n" + "\n".join(outros))
+    outros = []
+    for uid_str, dados in memorias.items():
+        if uid_str == chave_atual:
+            continue
+        fatos_outro = dados.get("fatos", [])
+        if fatos_outro:
+            nome_outro = (
+                "Okami / Gustavo"
+                if uid_str == str(MEU_USUARIO_ID)
+                else dados.get("nome", uid_str)
+            )
+            outros.append(f"- {nome_outro}: " + "; ".join(fatos_outro))
+    if outros:
+        titulo_outros = (
+            "Memórias sobre seus contatos:"
+            if eh_dono
+            else "Memórias sobre o dono e outros contatos:"
+        )
+        blocos.append(f"{titulo_outros}\n" + "\n".join(outros))
 
     blocos.append(
         "Regras de uso da memória (OBRIGATÓRIO — VIOLAÇÃO = ERRO GRAVE):\n"
@@ -286,6 +301,7 @@ def _atualizar_memoria_pessoa(user_id, nome_pessoa, texto_usuario, resposta_oswa
     eh_dono = (user_id == MEU_USUARIO_ID)
     nome_exibicao = nome_pessoa or ("Okami / Gustavo" if eh_dono else str(user_id))
     chave_falante = str(user_id)
+    dono_uid_str = str(MEU_USUARIO_ID)
 
     try:
         with lock_memoria:
@@ -299,16 +315,22 @@ def _atualizar_memoria_pessoa(user_id, nome_pessoa, texto_usuario, resposta_oswa
                 }
             }
 
-            if eh_dono:
-                for nome_c, uid_c in estado.CONTATOS.items():
-                    uid_str = str(uid_c)
-                    if uid_str == chave_falante:
-                        continue
-                    alvos_por_id[uid_str] = {
-                        "nome": memorias.get(uid_str, {}).get("nome") or nome_c,
-                        "papel": "contato",
-                        "fatos": list(memorias.get(uid_str, {}).get("fatos", [])),
-                    }
+            if dono_uid_str not in alvos_por_id:
+                alvos_por_id[dono_uid_str] = {
+                    "nome": memorias.get(dono_uid_str, {}).get("nome") or "Okami / Gustavo",
+                    "papel": "dono",
+                    "fatos": list(memorias.get(dono_uid_str, {}).get("fatos", [])),
+                }
+
+            for nome_c, uid_c in estado.CONTATOS.items():
+                uid_str = str(uid_c)
+                if uid_str in alvos_por_id:
+                    continue
+                alvos_por_id[uid_str] = {
+                    "nome": memorias.get(uid_str, {}).get("nome") or nome_c,
+                    "papel": "contato",
+                    "fatos": list(memorias.get(uid_str, {}).get("fatos", [])),
+                }
 
             nome_para_uid = {}
             fatos_por_nome = {}
@@ -318,6 +340,11 @@ def _atualizar_memoria_pessoa(user_id, nome_pessoa, texto_usuario, resposta_oswa
                     chave_nome = f"{chave_nome} ({uid_str})"
                 nome_para_uid[chave_nome.lower()] = uid_str
                 fatos_por_nome[chave_nome] = info["fatos"]
+
+            # Garante que variações do nome do dono sempre resolvam para o ID dele
+            if dono_uid_str in alvos_por_id:
+                for alias in ("okami", "gustavo", "okami / gustavo", "dono"):
+                    nome_para_uid.setdefault(alias, dono_uid_str)
 
             entrada_prompt = (
                 f"Quem falou agora: {nome_exibicao}\n"

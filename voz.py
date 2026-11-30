@@ -151,7 +151,6 @@ def gravar_ate_silencio(taxa_amostragem=16000, silencio_fim=1.2, timeout_inicio=
 
     return np.concatenate(blocos, axis=0)
 
-
 def ouvir_e_processar():
     estado.CONTATOS, estado.CIDADES_CONTATOS = carregar_agenda()
 
@@ -175,40 +174,60 @@ def ouvir_e_processar():
         texto = reconhecedor.recognize_google(audio_data, language="pt-BR").strip()
         print(f"    -> Transcrito: '{texto}'")
 
-        # ==========================================================
-        # ROTAS EXCLUSIVAS COM PREFIXO OBRIGATÓRIO ("Oswaldo ...")
-        # ==========================================================
-        match_oswaldo = re.match(r'^os[wv]aldo[\s,.:;-]+(.+)$', texto, re.IGNORECASE)
-        prefixo_ia = bool(match_oswaldo)
-        if match_oswaldo:
-            subcomando = match_oswaldo.group(1).strip().lower().rstrip("?.!")
-
-            if re.match(r'^desligar(\s+o)?(\s+(pc|computador))?$', subcomando):
-                enviar_pv(acao_desligar())
-                return
-
-            if re.match(r'^cancelar(\s+(o\s+)?desligamento)?$', subcomando):
-                enviar_pv(acao_cancelar_desligamento())
-                return
-
-            if re.match(r'^reiniciar(\s+o\s+sistema)?$', subcomando):
-                enviar_pv("🔄 **Reiniciando...**", aguardar=True)
-                acao_reiniciar()
-                return
-
-            if re.match(r'^modo\s+(?:de\s+)?economia(?:\s+de\s+energia)?$', subcomando):
-                enviar_pv(acao_modo_energia("economia"))
-                return
-
-            if re.match(r'^mo[rd]o\s+(?:de\s+)?(?:alto\s+)?desempenho(?:\s+m[áa]ximo)?$', subcomando):
-                enviar_pv(acao_modo_energia("desempenho"))
-                return
-
-        # ==========================================================
-        # ROTAS COM PREFIXO OPCIONAL
-        # ==========================================================
-        comando = re.sub(r'^os[wv]aldo[\s,.:;-]*', '', texto, flags=re.IGNORECASE).strip()
+        comando = texto.strip()
         comando_limpo = comando.lower().rstrip("?.! ")
+
+        # Exceção única que contém "oswaldo" no nome do comando
+        if re.match(r'^copiar\s+os[wv]aldo$', comando_limpo):
+            threading.Thread(
+                target=lambda: enviar_pv(acao_copiar_oswaldo()),
+                daemon=True
+            ).start()
+            return
+
+        # ==========================================================
+        # PRIORIDADE MÁXIMA: Mencionou "Oswaldo" -> Vai direto pra IA
+        # ==========================================================
+        if re.search(r'\bos[wv]aldo\b', texto, re.IGNORECASE):
+            if not estado.IA_ATIVA:
+                tocar_bip(300, 0.25)
+                print("    -> [AVISO] IA desativada (!oswaldo off).")
+                return
+
+            print("    -> Encaminhando para IA...")
+            tocar_bip(880, 0.1)
+
+            threading.Thread(
+                target=lambda: enviar_pv(
+                    responder_ia(texto, sessao="voz")
+                ),
+                daemon=True
+            ).start()
+            return
+
+        # ==========================================================
+        # COMANDOS DIRETOS (Sem prefixo)
+        # ==========================================================
+        if re.match(r'^desligar(\s+o)?(\s+(pc|computador))?$', comando_limpo):
+            enviar_pv(acao_desligar())
+            return
+
+        if re.match(r'^reiniciar(\s+o\s+sistema)?$', comando_limpo):
+            enviar_pv("🔄 **Reiniciando...**", aguardar=True)
+            acao_reiniciar()
+            return
+
+        if re.match(r'^cancelar(\s+(o\s+)?desligamento)?$', comando_limpo):
+            enviar_pv(acao_cancelar_desligamento())
+            return
+
+        if re.match(r'^modo\s+(?:de\s+)?economia(?:\s+de\s+energia)?$', comando_limpo):
+            enviar_pv(acao_modo_energia("economia"))
+            return
+
+        if re.match(r'^mo[rd]o\s+(?:de\s+)?(?:alto\s+)?desempenho(?:\s+m[áa]ximo)?$', comando_limpo):
+            enviar_pv(acao_modo_energia("desempenho"))
+            return
 
         mapa_telas = {
             "1": 1, "um": 1, "uma": 1,
@@ -257,13 +276,6 @@ def ouvir_e_processar():
         match_lembrete = re.match(r'^me\s+lembr[ae]\s+(?:de\s+)?(.+)$', comando, re.IGNORECASE)
         if match_lembrete:
             processar_lembrete(match_lembrete.group(1))
-            return
-
-        if re.match(r'^copiar\s+os[wv]aldo$', comando_limpo):
-            threading.Thread(
-                target=lambda: enviar_pv(acao_copiar_oswaldo()),
-                daemon=True
-            ).start()
             return
 
         match_spotify = re.match(r'^(?:ouvir|tocar)\s+(.+)$', comando, re.IGNORECASE)
@@ -359,7 +371,6 @@ def ouvir_e_processar():
             ).start()
             return
 
-        comando_limpo = comando.lower().rstrip("?.! ")
         if comando_limpo.startswith(("previsão", "previsao")):
             eh_amanha = "amanhã" in comando_limpo or "amanha" in comando_limpo
             threading.Thread(
@@ -368,29 +379,6 @@ def ouvir_e_processar():
             ).start()
             return
 
-
-        # Se utilizou o prefixo Oswaldo e não foi
-        # reconhecido por nenhum comando tradicional:
-        if prefixo_ia:
-            if not estado.IA_ATIVA:
-                tocar_bip(300, 0.25)
-                print("    -> [AVISO] IA desativada (!oswaldo off).")
-                return
-
-            print("    -> Encaminhando para o Ollama...")
-
-            tocar_bip(880, 0.1)
-
-            threading.Thread(
-                target=lambda: enviar_pv(
-                    responder_ia(comando, sessao="voz")
-                ),
-                daemon=True
-            ).start()
-
-            return
-
-        # Sem prefixo, mantém o comportamento original.
         tocar_bip(300, 0.25)
         print(f"    -> [AVISO] Comando ignorado: '{texto}'")
 
