@@ -155,7 +155,7 @@ async def limpar_conversa_contato(letra, canal_feedback):
             content=f"⚠️ Não foi possível limpar a DM de **{usuario.name}**."
         )
 
-
+    
 async def enviar_mensagem_contato(letra, texto_msg, canal_feedback):
     import discord
 
@@ -212,6 +212,7 @@ def iniciar_bot_discord():
         acao_fechar_programa,
         acao_listar_abertos,
         acao_status_sistema,
+        acao_limpar_self_discord,
     )
 
     print("[Bot Discord] Iniciando conexão...")
@@ -338,6 +339,20 @@ def iniciar_bot_discord():
         match_limpar = re.match(r'^!limpar-([a-zA-Z])$', comando)
         if match_limpar:
             await limpar_conversa_contato(match_limpar.group(1), message.channel)
+            return
+        
+        match_limpar_self = re.match(r'^!limpar-self(?:\s+(\d+))?$', comando)
+        if match_limpar_self:
+            qtd = int(match_limpar_self.group(1)) if match_limpar_self.group(1) else 15
+            await asyncio.sleep(0.4)  # Aguarda você soltar o Enter antes de segurar o Shift
+            total = await asyncio.to_thread(acao_limpar_self_discord, qtd)
+            if total >= 0:
+                await message.channel.send(
+                    f"🗑️ **{total} mensagem(ns)** sua(s) apagada(s).",
+                    delete_after=4
+                )
+            else:
+                await message.channel.send("⚠️ Erro ao tentar clicar nas mensagens do Discord.", delete_after=4)
             return
 
         elif comando.startswith(("!ouvir ", "!tocar ")):

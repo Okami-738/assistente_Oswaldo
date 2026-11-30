@@ -99,7 +99,7 @@ async def enviar_print_usuario(user_id, tela=None, canal_feedback=None):
 def acao_capturar_webcam():
     import cv2
 
-    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+    cap = cv2.VideoCapture(1, cv2.CAP_DSHOW)
     if not cap.isOpened():
         raise RuntimeError("Não foi possível acessar a webcam (pode estar em uso ou desconectada).")
 

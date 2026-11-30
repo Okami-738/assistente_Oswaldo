@@ -3,12 +3,51 @@ import asyncio
 import requests
 import numpy as np
 
-from config import GEMINI_API_KEY, MEU_USUARIO_ID
+#pro novo situacao
+import io
+import ollama
+from config import MODELO_VISAO_LOCAL
+
+
+
+from config import MEU_USUARIO_ID
 import estado
 from acoes.captura import acao_capturar_webcam
 
 MODELO_GEMINI_CACHE = None
 
+
+import io
+import ollama
+from config import MODELO_VISAO_LOCAL
+
+def descrever_imagem_local(imagem, prompt="me diga uma cor muito bonita"):
+    """
+    'imagem' pode ser:
+    - str / Path (caminho do arquivo .png/.jpg)
+    - bytes (imagem já codificada)
+    - PIL.Image.Image (captura em memória)
+    """
+    if hasattr(imagem, "save"):  # Caso venha como objeto PIL.Image
+        buffer = io.BytesIO()
+        imagem.save(buffer, format="JPEG", quality=85)
+        entrada_imagem = buffer.getvalue()
+    else:
+        entrada_imagem = imagem
+
+    resposta = ollama.chat(
+        model=MODELO_VISAO_LOCAL,
+        messages=[
+            {
+                "role": "user",
+                "content": prompt,
+                "images": [entrada_imagem],
+            }
+        ],
+        options={"temperature": 0.2},
+        keep_alive=0,  # Descarrega o modelo da VRAM imediatamente após responder
+    )
+    return resposta["message"]["content"].strip()
 
 def obter_previsao(amanha=False, user_id=MEU_USUARIO_ID, nome_usuario=""):
     info_local = estado.CIDADES_CONTATOS.get(user_id, estado.CIDADES_CONTATOS[MEU_USUARIO_ID])
@@ -84,112 +123,23 @@ def _preparar_imagem_leve(foto_bytes, largura_max=640, qualidade=80):
     return buf.tobytes() if ok else foto_bytes
 
 
-def _listar_modelos_candidatos(headers):
-    if MODELO_GEMINI_CACHE:
-        return [MODELO_GEMINI_CACHE]
-
-    resp = requests.get(
-        "https://generativelanguage.googleapis.com/v1beta/models",
-        headers=headers,
-        timeout=15
-    )
-    if not resp.ok:
-        try:
-            detalhe = resp.json().get("error", {}).get("message", resp.text)
-        except Exception:
-            detalhe = resp.text
-        raise RuntimeError(f"Erro ao listar modelos (HTTP {resp.status_code}): {detalhe}")
-
-    modelos = resp.json().get("models", [])
-    ignorados = (
-        "embedding", "aqa", "imagen", "veo", "tts",
-        "audio", "image", "live", "robotics", "computer-use", "customtools", "gemma"
-    )
-
-    validos = [
-        m["name"] for m in modelos
-        if "generateContent" in m.get("supportedGenerationMethods", [])
-        and not any(tag in m.get("name", "").lower() for tag in ignorados)
-    ]
-
-    if not validos:
-        raise RuntimeError("Nenhum modelo compatível com generateContent disponível.")
-
-    def _prioridade(nome):
-        n = nome.lower()
-        if "hydrogen" in n:
-            return 0
-        if "flash-lite" in n:
-            return 1
-        if "flash" in n:
-            return 2
-        return 3
-
-    return sorted(validos, key=_prioridade)
-
-
 def acao_descrever_situacao():
-    global MODELO_GEMINI_CACHE
-
-    if not GEMINI_API_KEY or GEMINI_API_KEY == "...":
-        return "⚠️ Chave da API do Gemini não configurada."
+    if not MODELO_VISAO_LOCAL:
+        return "⚠️ Modelo de visão local (`MODELO_VISAO_LOCAL`) não configurado."
 
     foto_bruta = acao_capturar_webcam()
     foto_leve = _preparar_imagem_leve(foto_bruta)
-    imagem_b64 = base64.b64encode(foto_leve).decode("utf-8")
 
-    headers = {
-        "Content-Type": "application/json",
-        "x-goog-api-key": GEMINI_API_KEY
-    }
-    payload = {
-        "contents": [{
-            "role": "user",
-            "parts": [
-                {
-                    "text": (
-                        "Descreva brevemente em português (1 a 3 frases curtas e naturais) "
-                        "o que a pessoa está fazendo ou qual é a situação dela na webcam agora. expressões, gestos, postura e roupas"
-                        "o que está na cama no quarto no fundo da imagem, que objetos estão nela."
-                        "Se a cadeira estiver vazia ou ninguém aparecer, apenas diga que não está na frente do PC no momento."
-                    )
-                },
-                {
-                    "inline_data": {
-                        "mime_type": "image/jpeg",
-                        "data": imagem_b64
-                    }
-                }
-            ]
-        }]
-    }
+    prompt = (
+        "Analise a imagem da webcam e responda em português em 2 ou 3 frases curtas, "
+        "descrevendo apenas o que está claramente visível, sem inventar detalhes no escuro.\n"
+        "Siga estritamente UMA das opções abaixo:\n"
+        "- CASO 1 (Cadeira vazia / sem pessoa): Responda APENAS 'Não há ninguém na frente do PC no momento.' e pare.\n"
+        "- CASO 2 (Há uma pessoa visível): Descreva o que ela está fazendo, sua postura, expressão e roupas, "
+        "e mencione apenas objetos claramente iluminados ao fundo (não mencione cadeira vazia)."
+    )
 
-    candidatos = _listar_modelos_candidatos(headers)
-    ultimo_erro = "Nenhum modelo respondeu."
-
-    for modelo in candidatos:
-        url = f"https://generativelanguage.googleapis.com/v1beta/{modelo}:generateContent"
-        resp = requests.post(url, headers=headers, json=payload, timeout=45)
-
-        if resp.ok:
-            MODELO_GEMINI_CACHE = modelo
-            print(f"[Gemini] Modelo em uso: {modelo}")
-            dados = resp.json()
-            partes = dados["candidates"][0]["content"]["parts"]
-            texto = "".join(p.get("text", "") for p in partes if not p.get("thought"))
-            return texto.strip()
-
-        MODELO_GEMINI_CACHE = None
-        try:
-            detalhe = resp.json().get("error", {}).get("message", resp.text)
-        except Exception:
-            detalhe = resp.text
-        ultimo_erro = f"{modelo} -> HTTP {resp.status_code}: {detalhe}"
-
-        if resp.status_code in (401, 403, 429):
-            break
-
-    raise RuntimeError(ultimo_erro)
+    return descrever_imagem_local(foto_leve, prompt=prompt)
 
 
 async def processar_comando_situacao(message):

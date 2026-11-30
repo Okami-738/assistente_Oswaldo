@@ -164,7 +164,11 @@ def acao_tocar_spotify(musica):
         except Exception:
             artista = ""
 
-        print(f"[Spotify] Encontrado: {nome_exato} - {artista}")
+        track_uri = getattr(faixa, "uri", None)
+        if not track_uri and getattr(faixa, "id", None):
+            track_uri = f"spotify:track:{faixa.id}"
+
+        print(f"[Spotify] Encontrado: {nome_exato} - {artista} ({track_uri or 'sem URI'})")
 
     except Exception as e:
         enviar_pv(f"⚠️ Erro ao buscar música no SpotAPI: `{e}`")
@@ -179,10 +183,15 @@ def acao_tocar_spotify(musica):
         os.startfile("spotify:")
         time.sleep(4.5)
 
-    termo_busca = f"{nome_exato} {artista}".strip()
-    query = urllib.parse.quote(termo_busca)
-    os.startfile(f"spotify:search:{query}")
-    time.sleep(3.5)
+    # Abre direto a página da faixa (botão Play fixo); se não houver ID, cai na busca
+    if track_uri:
+        os.startfile(track_uri)
+    else:
+        termo_busca = f"{nome_exato} {artista}".strip()
+        query = urllib.parse.quote(termo_busca)
+        os.startfile(f"spotify:search:{query}")
+
+    time.sleep(2.5)
 
     ps_script = r"""
     Add-Type -AssemblyName UIAutomationClient
@@ -190,10 +199,36 @@ def acao_tocar_spotify(musica):
 
     Add-Type @"
     using System;
+    using System.Threading;
     using System.Runtime.InteropServices;
     public class SpotifyWin {
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+        [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+        [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+        [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
+
+        public static void ForceFocus(IntPtr hWnd) {
+            IntPtr fg = GetForegroundWindow();
+            uint dummy;
+            uint fgThread = GetWindowThreadProcessId(fg, out dummy);
+            uint curThread = GetCurrentThreadId();
+            if (fgThread != curThread) AttachThreadInput(fgThread, curThread, true);
+            SetForegroundWindow(hWnd);
+            if (fgThread != curThread) AttachThreadInput(fgThread, curThread, false);
+        }
+
+        public static void ClickAt(int x, int y) {
+            SetCursorPos(x, y);
+            Thread.Sleep(45);
+            mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(25);
+            mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+        }
     }
 "@
 
@@ -203,14 +238,16 @@ def acao_tocar_spotify(musica):
     $hwnd = $proc.MainWindowHandle
     if ([SpotifyWin]::IsIconic($hwnd)) {
         [SpotifyWin]::ShowWindow($hwnd, 9)
-        Start-Sleep -Milliseconds 400
+        Start-Sleep -Milliseconds 300
     }
+    [SpotifyWin]::ForceFocus($hwnd)
+    Start-Sleep -Milliseconds 300
 
     $win = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
     $winRect = $win.Current.BoundingRectangle
 
-    $minX = $winRect.Left + ($winRect.Width * 0.22)
-    $minY = $winRect.Top + 115
+    $minX = $winRect.Left + ($winRect.Width * 0.18)
+    $minY = $winRect.Top + 100
     $maxY = $winRect.Bottom - 95
 
     $tituloEscapado = [regex]::Escape($env:SPOTIFY_TRACK_NAME)
@@ -228,8 +265,8 @@ def acao_tocar_spotify(musica):
         if ($r.Width -le 0 -or $r.Left -le $minX -or $r.Top -le $minY -or $r.Bottom -ge $maxY) { continue }
 
         $nome = $btn.Current.Name
-        $ehBotaoVerdeTopo = ($r.Width -ge 40 -and $r.Height -ge 40 -and $r.Top -lt ($winRect.Top + 360) -and $nome -match "^(Tocar|Play)(\s|$)")
-        $ehMusicaExata = ($nome -match "^(Tocar|Play)\s+$tituloEscapado(?![\wÀ-ÿ])")
+        $ehBotaoVerdeTopo = ($r.Width -ge 40 -and $r.Height -ge 40 -and $r.Top -lt ($winRect.Top + 520) -and $nome -match "^(Tocar|Reproduzir|Play)(\s|$)")
+        $ehMusicaExata = ($nome -match "^(Tocar|Reproduzir|Play)\s+$tituloEscapado(?![\wÀ-ÿ])")
 
         if ($ehBotaoVerdeTopo -or $ehMusicaExata) {
             $candidatos += $btn
@@ -239,10 +276,10 @@ def acao_tocar_spotify(musica):
     $alvo = $candidatos | Sort-Object { $_.Current.BoundingRectangle.Top } | Select-Object -First 1
 
     if ($alvo) {
-        try {
-            $invoke = $alvo.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-            $invoke.Invoke()
-        } catch {}
+        $br = $alvo.Current.BoundingRectangle
+        $bx = [int]($br.Left + ($br.Width / 2))
+        $by = [int]($br.Top + ($br.Height / 2))
+        [SpotifyWin]::ClickAt($bx, $by)
     }
     """
     env = os.environ.copy()

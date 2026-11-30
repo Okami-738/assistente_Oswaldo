@@ -775,3 +775,175 @@ def acao_fechar_programa(nome_busca):
 
     erro = (res.stderr or res.stdout or b"").decode("cp850", errors="replace").strip()
     return f"⚠️ Não consegui fechar **`{escolhido['nome']}`**: `{erro}`"
+
+def acao_limpar_self_discord(limite=15):
+    ps_script = f"""
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+
+    Add-Type @"
+    using System;
+    using System.Threading;
+    using System.Runtime.InteropServices;
+    public class DiscordClicker {{
+        [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+        [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+        [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+        [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
+        [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        public static void ForceFocus(IntPtr hWnd) {{
+            IntPtr fg = GetForegroundWindow();
+            uint dummy;
+            uint fgThread = GetWindowThreadProcessId(fg, out dummy);
+            uint curThread = GetCurrentThreadId();
+            if (fgThread != curThread) AttachThreadInput(fgThread, curThread, true);
+            SetForegroundWindow(hWnd);
+            if (fgThread != curThread) AttachThreadInput(fgThread, curThread, false);
+        }}
+
+        public static void ClickAt(int x, int y) {{
+            SetCursorPos(x, y);
+            Thread.Sleep(45);
+            mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(25);
+            mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+        }}
+
+        public static void ScrollUp() {{
+            mouse_event(0x0800, 0, 0, 600, UIntPtr.Zero);
+        }}
+    }}
+"@
+
+    $proc = Get-Process -Name "Discord" -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowHandle -ne [IntPtr]::Zero }} | Select-Object -First 1
+    if (-not $proc) {{
+        Write-Output "0"
+        exit
+    }}
+
+    $hwnd = $proc.MainWindowHandle
+    if ([DiscordClicker]::IsIconic($hwnd)) {{
+        [DiscordClicker]::ShowWindow($hwnd, 9)
+        Start-Sleep -Milliseconds 300
+    }}
+    [DiscordClicker]::ForceFocus($hwnd)
+    Start-Sleep -Milliseconds 250
+
+    $win = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    $winRect = $win.Current.BoundingRectangle
+
+    $minY = $winRect.Top + 65
+    $maxY = $winRect.Bottom - 75
+    $centroX = [int]($winRect.Left + ($winRect.Width * 0.55))
+    $centroY = [int]($winRect.Top + ($winRect.Height * 0.5))
+
+    $condItem = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::ListItem
+    )
+    $condBtn = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Button
+    )
+
+    $apagadas = 0
+    $scrollSemSucesso = 0
+
+    try {{
+        # Mantém Shift pressionado para pular a confirmação de exclusão
+        [DiscordClicker]::keybd_event(0x10, 0x2A, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 80
+
+        while ($apagadas -lt {limite} -and $scrollSemSucesso -lt 5) {{
+            $itens = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condItem)
+            $visiveis = @()
+
+            foreach ($it in $itens) {{
+                if ($it.Current.IsOffscreen) {{ continue }}
+                $r = $it.Current.BoundingRectangle
+                # Garante margem no topo (+22px) para a barra flutuante de excluir não ficar cortada
+                if ($r.Width -gt 120 -and $r.Height -gt 15 -and $r.Top -gt ($minY + 22) -and $r.Bottom -lt ($maxY - 10)) {{
+                    $visiveis += $it
+                }}
+            }}
+
+            $ordenados = $visiveis | Sort-Object {{ $_.Current.BoundingRectangle.Bottom }} -Descending
+            $apagouNestaPassada = $false
+
+            foreach ($item in $ordenados) {{
+                $r = $item.Current.BoundingRectangle
+                $hoverX = [int]($r.Left + 140)
+                # Mira na parte inferior do bloco (onde fica o texto da mensagem, ignorando o cabeçalho de horário)
+                $hoverY = [int][Math]::Max($minY + 25, [Math]::Min($maxY - 12, $r.Bottom - 12))
+
+                # Pequeno deslocamento antes de posicionar para forçar o Chromium a disparar mouseenter mesmo após colapso de layout
+                [DiscordClicker]::SetCursorPos($hoverX - 20, $hoverY)
+                Start-Sleep -Milliseconds 35
+                [DiscordClicker]::SetCursorPos($hoverX, $hoverY)
+                Start-Sleep -Milliseconds 150
+
+                $botoes = $item.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condBtn)
+                $btnExcluir = $null
+
+                foreach ($b in $botoes) {{
+                    if ($b.Current.IsOffscreen) {{ continue }}
+                    if ($b.Current.Name -match "^(Excluir mensagem|Delete Message|Excluir|Delete)$") {{
+                        $btnExcluir = $b
+                        break
+                    }}
+                }}
+
+                if ($btnExcluir) {{
+                    $br = $btnExcluir.Current.BoundingRectangle
+                    if ($br.Width -gt 0 -and $br.Height -gt 0 -and $br.Top -ge $minY) {{
+                        $bx = [int]($br.Left + ($br.Width / 2))
+                        $by = [int]($br.Top + ($br.Height / 2))
+
+                        [DiscordClicker]::ClickAt($bx, $by)
+                        $apagadas++
+                        $apagouNestaPassada = $true
+                        $scrollSemSucesso = 0
+                        Start-Sleep -Milliseconds 280
+                        break
+                    }}
+                }}
+            }}
+
+            if (-not $apagouNestaPassada) {{
+                $scrollSemSucesso++
+                [DiscordClicker]::SetCursorPos($centroX, $centroY)
+                Start-Sleep -Milliseconds 50
+                [DiscordClicker]::ScrollUp()
+                Start-Sleep -Milliseconds 420
+            }}
+        }}
+    }} finally {{
+        [DiscordClicker]::keybd_event(0x10, 0x2A, 2, [UIntPtr]::Zero)
+    }}
+
+    Write-Output $apagadas
+    """
+
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            creationflags=0x08000000
+        )
+        saida = (res.stdout or "").strip().splitlines()
+        total = int(saida[-1]) if saida and saida[-1].isdigit() else 0
+        print(f"[Discord UI] Mensagens próprias apagadas: {total}")
+        return total
+    except Exception as e:
+        print(f"[ERRO Limpar Self UI]: {e}")
+        return -1
+
+
+
