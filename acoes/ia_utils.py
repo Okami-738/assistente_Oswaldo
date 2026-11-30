@@ -12,6 +12,7 @@ from config import MODELO_VISAO_LOCAL
 
 from config import MEU_USUARIO_ID
 import estado
+from discord_bot import registrar_resposta_contato, obter_origem_canal
 from acoes.captura import acao_capturar_webcam
 
 MODELO_GEMINI_CACHE = None
@@ -150,9 +151,23 @@ async def processar_comando_situacao(message):
         async with message.channel.typing():
             async with estado.CAMERA_LOCK:
                 descricao = await asyncio.to_thread(acao_descrever_situacao)
-        await message.channel.send(f"**Situação atual do endeota:** {descricao}")
+        resposta = f"**Situação atual do endeota:** {descricao}"
+        await message.channel.send(resposta)
+        await asyncio.to_thread(
+            registrar_resposta_contato,
+            message.author.id,
+            obter_origem_canal(message.channel),
+            resposta,
+        )
     except Exception as e:
-        await message.channel.send(f"⚠️ Erro ao verificar situação: `{e}`")
+        msg_erro = f"⚠️ Erro ao verificar situação: `{e}`"
+        await message.channel.send(msg_erro)
+        await asyncio.to_thread(
+            registrar_resposta_contato,
+            message.author.id,
+            obter_origem_canal(message.channel),
+            msg_erro,
+        )
 
 
 def acao_traduzir(texto=None):

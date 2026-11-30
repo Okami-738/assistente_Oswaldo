@@ -5,7 +5,7 @@ import subprocess
 import webbrowser
 import urllib.parse
 
-from discord_bot import enviar_pv
+from discord_bot import enviar_pv, registrar_resposta_contato, obter_origem_canal
 
 
 def _gerenciar_opera(fechar_youtube=False, mover_monitor_1=False, monitor_1=None):
@@ -145,7 +145,7 @@ def acao_assistir_youtube(url):
     _gerenciar_opera(mover_monitor_1=True, monitor_1=monitor_1)
 
 
-def acao_tocar_spotify(musica, canal_feedback=None, solicitado_por=None):
+def acao_tocar_spotify(musica, canal_feedback=None, solicitado_por=None, solicitado_por_id=None):
     import spotipy
     from spotipy.oauth2 import SpotifyOAuth
     from spotipy.exceptions import SpotifyException
@@ -160,6 +160,12 @@ def acao_tocar_spotify(musica, canal_feedback=None, solicitado_por=None):
     def _responder(texto):
         if canal_feedback and estado.BOT_LOOP:
             asyncio.run_coroutine_threadsafe(canal_feedback.send(texto), estado.BOT_LOOP)
+            if solicitado_por_id:
+                registrar_resposta_contato(
+                    solicitado_por_id,
+                    obter_origem_canal(canal_feedback),
+                    texto,
+                )
         else:
             enviar_pv(texto)
 

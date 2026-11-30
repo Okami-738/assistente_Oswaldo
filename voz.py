@@ -28,6 +28,7 @@ from acoes.captura import (
 )
 from acoes.midia import acao_tocar_spotify
 from acoes.ia_utils import acao_traduzir, obter_previsao
+from acoes.cerebro import responder_ia
 
 
 def tocar_bip(frequencia=800, duracao=0.15):
@@ -178,6 +179,7 @@ def ouvir_e_processar():
         # ROTAS EXCLUSIVAS COM PREFIXO OBRIGATÓRIO ("Oswaldo ...")
         # ==========================================================
         match_oswaldo = re.match(r'^os[wv]aldo[\s,.:;-]+(.+)$', texto, re.IGNORECASE)
+        prefixo_ia = bool(match_oswaldo)
         if match_oswaldo:
             subcomando = match_oswaldo.group(1).strip().lower().rstrip("?.!")
 
@@ -366,6 +368,29 @@ def ouvir_e_processar():
             ).start()
             return
 
+
+        # Se utilizou o prefixo Oswaldo e não foi
+        # reconhecido por nenhum comando tradicional:
+        if prefixo_ia:
+            if not estado.IA_ATIVA:
+                tocar_bip(300, 0.25)
+                print("    -> [AVISO] IA desativada (!oswaldo off).")
+                return
+
+            print("    -> Encaminhando para o Ollama...")
+
+            tocar_bip(880, 0.1)
+
+            threading.Thread(
+                target=lambda: enviar_pv(
+                    responder_ia(comando, sessao="voz")
+                ),
+                daemon=True
+            ).start()
+
+            return
+
+        # Sem prefixo, mantém o comportamento original.
         tocar_bip(300, 0.25)
         print(f"    -> [AVISO] Comando ignorado: '{texto}'")
 

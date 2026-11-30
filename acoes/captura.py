@@ -10,7 +10,7 @@ import requests
 
 from config import MEU_USUARIO_ID, WEBHOOK_CHAT, PASTA_ATUAL
 import estado
-from discord_bot import enviar_pv
+from discord_bot import enviar_pv, registrar_resposta_contato, obter_origem_canal
 
 
 def acao_capturar_telas(tela=None):
@@ -69,6 +69,13 @@ async def enviar_print_usuario(user_id, tela=None, canal_feedback=None):
         ]
         cabecalho = "🖥️ **Captura de tela:**" if user_id == MEU_USUARIO_ID else "**print do okami:**"
         await usuario.send(content=cabecalho, files=arquivos)
+        await asyncio.to_thread(
+            registrar_resposta_contato,
+            user_id,
+            "DM",
+            cabecalho,
+            [nome for nome, _ in imagens],
+        )
 
         detalhe_tela = f" (tela {tela})" if tela else ""
         print(f"[DM Print] Enviada{detalhe_tela} para {usuario.name} ({user_id}).")
@@ -99,7 +106,7 @@ async def enviar_print_usuario(user_id, tela=None, canal_feedback=None):
 def acao_capturar_webcam():
     import cv2
 
-    cap = cv2.VideoCapture(1, cv2.CAP_DSHOW)
+    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
     if not cap.isOpened():
         raise RuntimeError("Não foi possível acessar a webcam (pode estar em uso ou desconectada).")
 
@@ -168,22 +175,52 @@ async def processar_comando_camera(message):
             try:
                 resposta = await estado.BOT_CLIENT.wait_for("message", check=check_resposta, timeout=60.0)
                 decisao = resposta.content.strip().lower()
+                origem = obter_origem_canal(message.channel)
 
                 if decisao == "s":
                     arquivo_contato = discord.File(fp=io.BytesIO(foto_bytes), filename="webcam.jpg")
                     await message.channel.send(content="📷 **Foto da webcam:**", file=arquivo_contato)
                     await aviso_contato.delete()
                     await dm_dono.send(f"✅ Foto enviada para **{nome_agenda}**.")
+                    await asyncio.to_thread(
+                        registrar_resposta_contato,
+                        message.author.id,
+                        origem,
+                        "📷 **Foto da webcam:**",
+                        ["webcam.jpg"],
+                    )
                 else:
-                    await aviso_contato.edit(content="🚫 Pedido de câmera recusado.")
+                    msg_recusa = "🚫 Pedido de câmera recusado."
+                    await aviso_contato.edit(content=msg_recusa)
                     await dm_dono.send(f"❌ Envio recusado para **{nome_agenda}**.")
+                    await asyncio.to_thread(
+                        registrar_resposta_contato,
+                        message.author.id,
+                        origem,
+                        msg_recusa,
+                    )
 
             except asyncio.TimeoutError:
-                await aviso_contato.edit(content="⌛ Tempo esgotado (sem resposta).")
+                msg_timeout = "⌛ Tempo esgotado (sem resposta)."
+                await aviso_contato.edit(content=msg_timeout)
                 await dm_dono.send(f"⌛ Tempo esgotado para o pedido de **{nome_agenda}** (foto não enviada).")
+                await asyncio.to_thread(
+                    registrar_resposta_contato,
+                    message.author.id,
+                    obter_origem_canal(message.channel),
+                    msg_timeout,
+                )
 
     except Exception as e:
-        await message.channel.send(f"⚠️ Erro ao capturar webcam: `{e}`")
+        msg_erro = f"⚠️ Erro ao capturar webcam: `{e}`"
+        await message.channel.send(msg_erro)
+        if message.author.id != MEU_USUARIO_ID:
+            await asyncio.to_thread(
+                registrar_resposta_contato,
+                message.author.id,
+                obter_origem_canal(message.channel),
+                msg_erro,
+            )
 
 
 async def enviar_camera_usuario(user_id):
@@ -196,6 +233,13 @@ async def enviar_camera_usuario(user_id):
 
         cabecalho = "📷 **Foto da webcam:**" if user_id == MEU_USUARIO_ID else "**foto do okami:**"
         await usuario.send(content=cabecalho, file=arquivo)
+        await asyncio.to_thread(
+            registrar_resposta_contato,
+            user_id,
+            "DM",
+            cabecalho,
+            ["webcam.jpg"],
+        )
 
         print(f"[DM Câmera] Enviada para {usuario.name} ({user_id}).")
 
@@ -259,12 +303,21 @@ async def enviar_clipboard_usuario(user_id):
         if tipo == "texto":
             cabecalho = "📋 **Área de transferência:**\n" if eh_proprio else "**colado do okami:**\n"
             if len(cabecalho) + len(dados) <= 2000:
-                await usuario.send(content=f"{cabecalho}{dados}")
+                conteudo_enviado = f"{cabecalho}{dados}"
+                await usuario.send(content=conteudo_enviado)
+                await asyncio.to_thread(registrar_resposta_contato, user_id, "DM", conteudo_enviado)
                 if not eh_proprio:
                     enviar_pv(f"✅enviado na DM de **{usuario.name}**:\n> {dados}")
             else:
                 arquivo = discord.File(fp=io.BytesIO(dados.encode("utf-8")), filename="texto_colado.txt")
                 await usuario.send(content=cabecalho.strip(), file=arquivo)
+                await asyncio.to_thread(
+                    registrar_resposta_contato,
+                    user_id,
+                    "DM",
+                    cabecalho.strip(),
+                    ["texto_colado.txt"],
+                )
                 if not eh_proprio:
                     eu = await estado.BOT_CLIENT.fetch_user(MEU_USUARIO_ID)
                     copia = discord.File(fp=io.BytesIO(dados.encode("utf-8")), filename="texto_colado.txt")
@@ -274,6 +327,13 @@ async def enviar_clipboard_usuario(user_id):
             cabecalho = "📋 **Imagem da área de transferência:**" if eh_proprio else "**imagem do okami:**"
             arquivo = discord.File(fp=io.BytesIO(dados), filename="clipboard.png")
             await usuario.send(content=cabecalho, file=arquivo)
+            await asyncio.to_thread(
+                registrar_resposta_contato,
+                user_id,
+                "DM",
+                cabecalho,
+                ["clipboard.png"],
+            )
 
             if not eh_proprio:
                 eu = await estado.BOT_CLIENT.fetch_user(MEU_USUARIO_ID)
@@ -284,6 +344,13 @@ async def enviar_clipboard_usuario(user_id):
             cabecalho = f"📋 **Arquivo(s) colado(s) ({len(dados)}):**" if eh_proprio else "**arquivo(s) do okami:**"
             arquivos_dest = [discord.File(p) for p in dados[:10]]
             await usuario.send(content=cabecalho, files=arquivos_dest)
+            await asyncio.to_thread(
+                registrar_resposta_contato,
+                user_id,
+                "DM",
+                cabecalho,
+                [os.path.basename(p) for p in dados[:10]],
+            )
 
             if not eh_proprio:
                 eu = await estado.BOT_CLIENT.fetch_user(MEU_USUARIO_ID)

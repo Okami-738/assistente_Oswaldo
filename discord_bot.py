@@ -19,6 +19,7 @@ from config import (
 import estado
 estado.CONTATOS, estado.CIDADES_CONTATOS = carregar_agenda()
 estado.PERMISSOES_MUSICA = carregar_permissoes_musica()
+from acoes.cerebro import responder_ia
 
 
 async def _enviar_pv_async(mensagem):
@@ -51,7 +52,14 @@ def enviar_pv(mensagem, aguardar=False):
                 pass
 
 
-def registrar_mensagem_contato(nome_contato, user_id, username, origem, conteudo, anexos):
+def obter_origem_canal(canal):
+    guild = getattr(canal, "guild", None)
+    if guild is None:
+        return "DM"
+    return f"{guild.name} #{canal.name}"
+
+
+def registrar_mensagem_contato(nome_contato, user_id, username, origem, conteudo, anexos=None):
     os.makedirs(PASTA_HISTORICO, exist_ok=True)
 
     nome_seguro = re.sub(r'[\\/*?:"<>|]', "_", nome_contato.strip().lower()) or str(user_id)
@@ -72,6 +80,37 @@ def registrar_mensagem_contato(nome_contato, user_id, username, origem, conteudo
     with estado.lock_historico:
         with open(caminho_arquivo, "a", encoding="utf-8") as f:
             f.write(bloco)
+
+
+def registrar_resposta_contato(user_id, origem, conteudo="", anexos=None, nome_contato=None):
+    if user_id == MEU_USUARIO_ID or user_id not in estado.CONTATOS.values():
+        return
+
+    if not nome_contato:
+        nome_contato = next(
+            (nome for nome, uid in estado.CONTATOS.items() if uid == user_id),
+            str(user_id)
+        )
+
+    registrar_mensagem_contato(
+        nome_contato=nome_contato,
+        user_id=user_id,
+        username="Oswaldo",
+        origem=origem,
+        conteudo=(conteudo or "").strip(),
+        anexos=anexos or [],
+    )
+
+
+async def _enviar_e_registrar_contato(canal, user_id, texto, anexos=None):
+    await canal.send(texto)
+    await asyncio.to_thread(
+        registrar_resposta_contato,
+        user_id,
+        obter_origem_canal(canal),
+        texto,
+        anexos,
+    )
 
 
 async def limpar_pv_usuario(user_id=MEU_USUARIO_ID, limite=100, ignorar_id=None):
@@ -183,6 +222,14 @@ async def enviar_mensagem_contato(letra, texto_msg, canal_feedback):
     try:
         usuario = await estado.BOT_CLIENT.fetch_user(user_id)
         await usuario.send(texto_msg)
+        await asyncio.to_thread(
+            registrar_resposta_contato,
+            user_id,
+            "DM",
+            texto_msg,
+            None,
+            nome_contato,
+        )
         await canal_feedback.send(f"✅ Mensagem enviada para **{nome_contato.capitalize()}**:\n> {texto_msg}")
         print(f"[DM Enviada] Para {nome_contato} ({user_id}): {texto_msg}")
     except discord.Forbidden:
@@ -250,12 +297,13 @@ def iniciar_bot_discord():
         if message.guild is not None and MEU_SERVIDOR_ID and message.guild.id != MEU_SERVIDOR_ID:
             return
 
+        nome_contato = None
         if eh_contato and not eh_dono:
             nome_contato = next(
                 (nome for nome, uid in estado.CONTATOS.items() if uid == message.author.id),
                 message.author.name
             )
-            origem = "DM" if message.guild is None else f"{message.guild.name} #{message.channel.name}"
+            origem = obter_origem_canal(message.channel)
             anexos = [att.url for att in message.attachments]
 
             await asyncio.to_thread(
@@ -267,6 +315,51 @@ def iniciar_bot_discord():
                 message.content.strip(),
                 anexos
             )
+
+        # IA conversacional: disponível para o proprietário e contatos.
+        match_ia = re.match(
+            r'^osw[\s,.:;-]+(.+)$',
+            message.content.strip(),
+            re.IGNORECASE | re.DOTALL
+        )
+
+        if match_ia:#se teve o prefixo e nenhum comando
+            if not estado.IA_ATIVA:
+                await _enviar_e_registrar_contato(
+                    message.channel,
+                    message.author.id,
+                    "to em modo subconsciente, fala com o Okami"
+                )
+                return
+
+            pergunta = match_ia.group(1).strip()
+
+            if not pergunta:
+                await _enviar_e_registrar_contato(
+                    message.channel,
+                    message.author.id,
+                    "Pode falar, estou ouvindo."
+                )
+                return
+
+            nome_pessoa = "Okami / Gustavo" if eh_dono else nome_contato
+            sessao = f"discord:{message.channel.id}:{message.author.id}"
+
+            async with message.channel.typing():
+                resposta = await asyncio.to_thread(
+                    responder_ia,
+                    pergunta,
+                    sessao,
+                    message.author.id,
+                    nome_pessoa,
+                )
+
+            await _enviar_e_registrar_contato(
+                message.channel,
+                message.author.id,
+                resposta
+            )
+            return
 
         comando = message.content.strip().lower()
 
@@ -281,15 +374,23 @@ def iniciar_bot_discord():
                     delete_after=5
                 )
             else:
+                msg_limpar = f"✅ **{total} mensagem(ns)** minha(s) apagada(s) da nossa conversa."
                 await aviso.edit(
-                    content=f"✅ **{total} mensagem(ns)** minha(s) apagada(s) da nossa conversa.",
+                    content=msg_limpar,
                     delete_after=5
                 )
+                if eh_contato and not eh_dono:
+                    await asyncio.to_thread(
+                        registrar_resposta_contato,
+                        message.author.id,
+                        obter_origem_canal(message.channel),
+                        msg_limpar,
+                    )
             return
 
         if comando == "!camera" or (comando == "camera" and message.guild is None):
             if not estado.CAMERA_ATIVA:
-                await message.channel.send("🚫 vai tomar no cu porra")
+                await _enviar_e_registrar_contato(message.channel, message.author.id, "🚫 vai tomar no cu porra")
                 return
             await processar_comando_camera(message)
             return
@@ -302,13 +403,17 @@ def iniciar_bot_discord():
                 message.author.id,
                 message.author.display_name
             )
-            await message.channel.send(resposta)
+            await _enviar_e_registrar_contato(message.channel, message.author.id, resposta)
             return
         
 
         if comando in ("!situacao", "!situação", "ver minha situacao", "ver minha situação"):
             if not estado.CAMERA_ATIVA:
-                await message.channel.send("🚫 A câmera está desativada no momento.")
+                await _enviar_e_registrar_contato(
+                    message.channel,
+                    message.author.id,
+                    "🚫 A câmera está desativada no momento."
+                )
                 return
             await processar_comando_situacao(message)
             return
@@ -316,25 +421,35 @@ def iniciar_bot_discord():
         
         if comando.startswith(("!ouvir ", "!tocar ")):
             if not eh_dono and not estado.PERMISSOES_MUSICA.get(message.author.id, False):
-                await message.channel.send("🚫 Você não tem permissão para colocar música.")
+                await _enviar_e_registrar_contato(
+                    message.channel,
+                    message.author.id,
+                    "🚫 Você não tem permissão para colocar música."
+                )
                 return
 
             partes = message.content.strip().split(maxsplit=1)
             if len(partes) < 2 or not partes[1].strip():
-                await message.channel.send("⚠️ Uso correto: `!ouvir <nome da música>`")
+                await _enviar_e_registrar_contato(
+                    message.channel,
+                    message.author.id,
+                    "⚠️ Uso correto: `!ouvir <nome da música>`"
+                )
                 return
 
             musica = partes[1].strip()
             nome_solicitante = None
+            solicitado_por_id = None
             if not eh_dono:
                 nome_solicitante = next(
                     (n.capitalize() for n, uid in estado.CONTATOS.items() if uid == message.author.id),
                     message.author.display_name
                 )
+                solicitado_por_id = message.author.id
 
             threading.Thread(
                 target=acao_tocar_spotify,
-                args=(musica, message.channel, nome_solicitante),
+                args=(musica, message.channel, nome_solicitante, solicitado_por_id),
                 daemon=True
             ).start()
             return
@@ -353,6 +468,16 @@ def iniciar_bot_discord():
         elif comando in ("!camera on", "!camera ativar"):
             estado.CAMERA_ATIVA = True
             await message.channel.send("🔓 Comando `!camera` **ativado**.")
+
+        elif comando == "!oswaldo off":
+            estado.IA_ATIVA = False
+            await message.channel.send("🔒 Respostas com IA **desativadas**.")
+            return
+
+        elif comando == "!oswaldo on":
+            estado.IA_ATIVA = True
+            await message.channel.send("🔓 Respostas com IA **ativadas**.")
+            return
 
         elif comando == "!desligar":
             await message.channel.send(acao_desligar())
