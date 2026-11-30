@@ -13,8 +13,12 @@ from config import (
     PASTA_HISTORICO,
     carregar_agenda,
     carregar_programas,
+    carregar_permissoes_musica,
+    alternar_permissao_musica,
 )
 import estado
+estado.CONTATOS, estado.CIDADES_CONTATOS = carregar_agenda()
+estado.PERMISSOES_MUSICA = carregar_permissoes_musica()
 
 
 async def _enviar_pv_async(mensagem):
@@ -300,6 +304,7 @@ def iniciar_bot_discord():
             )
             await message.channel.send(resposta)
             return
+        
 
         if comando in ("!situacao", "!situação", "ver minha situacao", "ver minha situação"):
             if not estado.CAMERA_ATIVA:
@@ -307,6 +312,35 @@ def iniciar_bot_discord():
                 return
             await processar_comando_situacao(message)
             return
+
+        
+        if comando.startswith(("!ouvir ", "!tocar ")):
+            if not eh_dono and not estado.PERMISSOES_MUSICA.get(message.author.id, False):
+                await message.channel.send("🚫 Você não tem permissão para colocar música.")
+                return
+
+            partes = message.content.strip().split(maxsplit=1)
+            if len(partes) < 2 or not partes[1].strip():
+                await message.channel.send("⚠️ Uso correto: `!ouvir <nome da música>`")
+                return
+
+            musica = partes[1].strip()
+            nome_solicitante = None
+            if not eh_dono:
+                nome_solicitante = next(
+                    (n.capitalize() for n, uid in estado.CONTATOS.items() if uid == message.author.id),
+                    message.author.display_name
+                )
+
+            threading.Thread(
+                target=acao_tocar_spotify,
+                args=(musica, message.channel, nome_solicitante),
+                daemon=True
+            ).start()
+            return
+
+
+
 
         # Daqui para baixo, APENAS você pode executar os comandos
         if not eh_dono:
@@ -368,6 +402,22 @@ def iniciar_bot_discord():
                 daemon=True
             ).start()
             await message.channel.send(f"🎵 **Tocando no Spotify:** `{musica}`")
+
+        match_perm_musica = re.match(r'^!(?:tocar|ouvir)-([^\W\d_])$', comando)
+        if match_perm_musica:
+            nome_contato, user_id = await resolver_contato_letra(match_perm_musica.group(1), message.channel)
+            if not user_id:
+                return
+
+            novo_status = await asyncio.to_thread(alternar_permissao_musica, nome_contato)
+            if novo_status is None:
+                await message.channel.send(f"⚠️ Não consegui atualizar **`{nome_contato}`** no `contatos.json`.")
+                return
+
+            estado.PERMISSOES_MUSICA[user_id] = novo_status
+            estado_txt = "✅ **PODE** tocar música" if novo_status else "🚫 **NÃO PODE** tocar música"
+            await message.channel.send(f"🎵 **{nome_contato.capitalize()}:** {estado_txt}.")
+            return
 
         elif comando.startswith("!watch "):
             partes = message.content.strip().split(maxsplit=1)

@@ -145,151 +145,79 @@ def acao_assistir_youtube(url):
     _gerenciar_opera(mover_monitor_1=True, monitor_1=monitor_1)
 
 
-def acao_tocar_spotify(musica):
-    from spotapi import Public
+def acao_tocar_spotify(musica, canal_feedback=None, solicitado_por=None):
+    import spotipy
+    from spotipy.oauth2 import SpotifyOAuth
+    from spotipy.exceptions import SpotifyException
+    import estado
+    from config import (
+        SPOTIFY_CLIENT_ID,
+        SPOTIFY_CLIENT_SECRET,
+        SPOTIFY_REDIRECT_URI,
+        SPOTIFY_CACHE_PATH,
+    )
+
+    def _responder(texto):
+        if canal_feedback and estado.BOT_LOOP:
+            asyncio.run_coroutine_threadsafe(canal_feedback.send(texto), estado.BOT_LOOP)
+        else:
+            enviar_pv(texto)
 
     musica = musica.strip().rstrip("?.!")
-    print(f"[Spotify] Buscando via SpotAPI: {musica}")
+    print(f"[Spotify API] Buscando: {musica}")
 
     try:
-        resultados = asyncio.run(Public.search(musica, types="track", limit=1))
-        if not resultados.tracks:
-            enviar_pv(f"⚠️ Não encontrei nenhuma música para: `{musica}`")
+        auth_manager = SpotifyOAuth(
+            client_id=SPOTIFY_CLIENT_ID,
+            client_secret=SPOTIFY_CLIENT_SECRET,
+            redirect_uri=SPOTIFY_REDIRECT_URI,
+            scope="user-modify-playback-state user-read-playback-state",
+            cache_path=SPOTIFY_CACHE_PATH,
+            open_browser=True,
+        )
+        sp = spotipy.Spotify(auth_manager=auth_manager)
+
+        resultados = sp.search(q=musica, type="track", limit=1)
+        itens = resultados.get("tracks", {}).get("items", [])
+        if not itens:
+            _responder(f"⚠️ Não encontrei nenhuma música para: `{musica}`")
             return
 
-        faixa = resultados.tracks[0]
-        nome_exato = faixa.name
-        try:
-            artista = faixa.artists[0].name
-        except Exception:
-            artista = ""
+        faixa = itens[0]
+        nome_exato = faixa["name"]
+        track_uri = faixa["uri"]
+        artistas = ", ".join(a["name"] for a in faixa.get("artists", []))
 
-        track_uri = getattr(faixa, "uri", None)
-        if not track_uri and getattr(faixa, "id", None):
-            track_uri = f"spotify:track:{faixa.id}"
+        dispositivos = sp.devices().get("devices", [])
+        if not dispositivos:
+            os.startfile("spotify:")
+            for _ in range(10):
+                time.sleep(0.8)
+                dispositivos = sp.devices().get("devices", [])
+                if dispositivos:
+                    break
 
-        print(f"[Spotify] Encontrado: {nome_exato} - {artista} ({track_uri or 'sem URI'})")
+        if not dispositivos:
+            _responder("⚠️ O Spotify abriu, mas nenhum dispositivo ativo foi detectado a tempo.")
+            return
 
+        escolhido = next(
+            (d for d in dispositivos if d.get("is_active")),
+            next((d for d in dispositivos if d.get("type") == "Computer"), dispositivos[0])
+        )
+
+        sp.start_playback(device_id=escolhido["id"], uris=[track_uri])
+
+        detalhe_artista = f" — *{artistas}*" if artistas else ""
+        _responder(f"🎵 **Tocando no Spotify:** {nome_exato}{detalhe_artista}")
+
+        if solicitado_por:
+            enviar_pv(f"🎧 **{solicitado_por}** colocou para tocar: {nome_exato}{detalhe_artista}")
+
+    except SpotifyException as e:
+        if e.http_status == 403:
+            _responder("⚠️ O controle de reprodução da API oficial exige uma conta **Spotify Premium**.")
+        else:
+            _responder(f"⚠️ Erro na API do Spotify (`{e.http_status}`): `{e.msg}`")
     except Exception as e:
-        enviar_pv(f"⚠️ Erro ao buscar música no SpotAPI: `{e}`")
-        return
-
-    check = subprocess.run(
-        ["tasklist", "/fi", "imagename eq Spotify.exe"],
-        capture_output=True,
-        creationflags=0x08000000
-    )
-    if b"Spotify.exe" not in (check.stdout or b""):
-        os.startfile("spotify:")
-        time.sleep(4.5)
-
-    # Abre direto a página da faixa (botão Play fixo); se não houver ID, cai na busca
-    if track_uri:
-        os.startfile(track_uri)
-    else:
-        termo_busca = f"{nome_exato} {artista}".strip()
-        query = urllib.parse.quote(termo_busca)
-        os.startfile(f"spotify:search:{query}")
-
-    time.sleep(2.5)
-
-    ps_script = r"""
-    Add-Type -AssemblyName UIAutomationClient
-    Add-Type -AssemblyName UIAutomationTypes
-
-    Add-Type @"
-    using System;
-    using System.Threading;
-    using System.Runtime.InteropServices;
-    public class SpotifyWin {
-        [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-        [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
-        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-        [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-        [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-        [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
-        [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
-
-        public static void ForceFocus(IntPtr hWnd) {
-            IntPtr fg = GetForegroundWindow();
-            uint dummy;
-            uint fgThread = GetWindowThreadProcessId(fg, out dummy);
-            uint curThread = GetCurrentThreadId();
-            if (fgThread != curThread) AttachThreadInput(fgThread, curThread, true);
-            SetForegroundWindow(hWnd);
-            if (fgThread != curThread) AttachThreadInput(fgThread, curThread, false);
-        }
-
-        public static void ClickAt(int x, int y) {
-            SetCursorPos(x, y);
-            Thread.Sleep(45);
-            mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
-            Thread.Sleep(25);
-            mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
-        }
-    }
-"@
-
-    $proc = Get-Process -Name "Spotify" -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
-    if (-not $proc) { exit }
-
-    $hwnd = $proc.MainWindowHandle
-    if ([SpotifyWin]::IsIconic($hwnd)) {
-        [SpotifyWin]::ShowWindow($hwnd, 9)
-        Start-Sleep -Milliseconds 300
-    }
-    [SpotifyWin]::ForceFocus($hwnd)
-    Start-Sleep -Milliseconds 300
-
-    $win = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-    $winRect = $win.Current.BoundingRectangle
-
-    $minX = $winRect.Left + ($winRect.Width * 0.18)
-    $minY = $winRect.Top + 100
-    $maxY = $winRect.Bottom - 95
-
-    $tituloEscapado = [regex]::Escape($env:SPOTIFY_TRACK_NAME)
-
-    $condBtn = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::Button
-    )
-    $botoes = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condBtn)
-
-    $candidatos = @()
-    foreach ($btn in $botoes) {
-        if ($btn.Current.IsOffscreen) { continue }
-        $r = $btn.Current.BoundingRectangle
-        if ($r.Width -le 0 -or $r.Left -le $minX -or $r.Top -le $minY -or $r.Bottom -ge $maxY) { continue }
-
-        $nome = $btn.Current.Name
-        $ehBotaoVerdeTopo = ($r.Width -ge 40 -and $r.Height -ge 40 -and $r.Top -lt ($winRect.Top + 520) -and $nome -match "^(Tocar|Reproduzir|Play)(\s|$)")
-        $ehMusicaExata = ($nome -match "^(Tocar|Reproduzir|Play)\s+$tituloEscapado(?![\wÀ-ÿ])")
-
-        if ($ehBotaoVerdeTopo -or $ehMusicaExata) {
-            $candidatos += $btn
-        }
-    }
-
-    $alvo = $candidatos | Sort-Object { $_.Current.BoundingRectangle.Top } | Select-Object -First 1
-
-    if ($alvo) {
-        $br = $alvo.Current.BoundingRectangle
-        $bx = [int]($br.Left + ($br.Width / 2))
-        $by = [int]($br.Top + ($br.Height / 2))
-        [SpotifyWin]::ClickAt($bx, $by)
-    }
-    """
-    env = os.environ.copy()
-    env["SPOTIFY_TRACK_NAME"] = nome_exato
-
-    subprocess.run(
-        ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
-        env=env,
-        creationflags=0x08000000
-    )
-
-    detalhe_artista = f" — *{artista}*" if artista else ""
-    enviar_pv(f"🎵 **Tocando no Spotify:** {nome_exato}{detalhe_artista}")
+        _responder(f"⚠️ Erro ao tocar no Spotify: `{e}`")

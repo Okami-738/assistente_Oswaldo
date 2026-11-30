@@ -1,5 +1,5 @@
 import threading
-from config import carregar_agenda
+from config import carregar_agenda, carregar_permissoes_musica
 
 lock_historico = threading.Lock()
 lock_arquivo = threading.Lock()
@@ -11,3 +11,4 @@ CAMERA_ATIVA = True
 CAMERA_LOCK = None
 
 CONTATOS, CIDADES_CONTATOS = carregar_agenda()
+PERMISSOES_MUSICA = carregar_permissoes_musica()
