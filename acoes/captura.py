@@ -129,12 +129,88 @@ def acao_capturar_webcam():
     finally:
         cap.release()
 
-
-async def processar_comando_camera(message):
+async def solicitar_foto_autorizada(user_id, canal, nome_exibicao, username):
+    """Fluxo único de autorização: o dono vê a foto e responde s/n na DM dele."""
     import discord
 
     if estado.CAMERA_LOCK is None:
         estado.CAMERA_LOCK = asyncio.Lock()
+
+    async with estado.CAMERA_LOCK:
+        foto_bytes = await asyncio.to_thread(acao_capturar_webcam)
+
+        nome_agenda = next(
+            (nome.capitalize() for nome, uid in estado.CONTATOS.items() if uid == user_id),
+            nome_exibicao
+        )
+
+        aviso_contato = await canal.send("⏳ Aguardando autorização...")
+
+        eu = await estado.BOT_CLIENT.fetch_user(MEU_USUARIO_ID)
+        dm_dono = eu.dm_channel or await eu.create_dm()
+
+        arquivo_dono = discord.File(fp=io.BytesIO(foto_bytes), filename="webcam.jpg")
+        await dm_dono.send(
+            content=(
+                f"📷 **{nome_agenda}** (`{username}`) pediu uma foto da câmera.\n"
+                f"Posso mandar para essa pessoa? Responda **`s`** ou **`n`** *(expira em 60s)*:"
+            ),
+            file=arquivo_dono
+        )
+
+        def check_resposta(m):
+            return (
+                m.author.id == MEU_USUARIO_ID
+                and m.channel.id == dm_dono.id
+                and m.content.strip().lower() in ("s", "n")
+            )
+
+        try:
+            resposta = await estado.BOT_CLIENT.wait_for("message", check=check_resposta, timeout=60.0)
+            decisao = resposta.content.strip().lower()
+            origem = obter_origem_canal(canal)
+
+            if decisao == "s":
+                arquivo_contato = discord.File(fp=io.BytesIO(foto_bytes), filename="webcam.jpg")
+                await canal.send(content="📷 **Foto da webcam:**", file=arquivo_contato)
+                await aviso_contato.delete()
+                await dm_dono.send(f"✅ Foto enviada para **{nome_agenda}**.")
+                await asyncio.to_thread(
+                    registrar_resposta_contato, user_id, origem,
+                    "📷 **Foto da webcam:**", ["webcam.jpg"],
+                )
+            else:
+                msg_recusa = "🚫 Pedido de câmera recusado."
+                await aviso_contato.edit(content=msg_recusa)
+                await dm_dono.send(f"❌ Envio recusado para **{nome_agenda}**.")
+                await asyncio.to_thread(
+                    registrar_resposta_contato, user_id, origem, msg_recusa,
+                )
+
+        except asyncio.TimeoutError:
+            msg_timeout = "⌛ Tempo esgotado (sem resposta)."
+            await aviso_contato.edit(content=msg_timeout)
+            await dm_dono.send(f"⌛ Tempo esgotado para o pedido de **{nome_agenda}** (foto não enviada).")
+            await asyncio.to_thread(
+                registrar_resposta_contato, user_id, obter_origem_canal(canal), msg_timeout,
+            )
+
+
+async def solicitar_foto_autorizada_dm(user_id):
+    """Entrada para a ferramenta da IA: pede autorização do dono e responde na DM do contato."""
+    try:
+        usuario = await estado.BOT_CLIENT.fetch_user(user_id)
+        if not estado.CAMERA_ATIVA:
+            await usuario.send("🚫 A câmera está desativada no momento.")
+            return
+        canal = usuario.dm_channel or await usuario.create_dm()
+        await solicitar_foto_autorizada(user_id, canal, usuario.display_name, usuario.name)
+    except Exception as e:
+        enviar_pv(f"⚠️ Erro no pedido de foto (IA): `{e}`")
+
+
+async def processar_comando_camera(message):
+    import discord
 
     try:
         if message.author.id == MEU_USUARIO_ID:
@@ -143,73 +219,12 @@ async def processar_comando_camera(message):
             await message.channel.send(content="📷 **Foto da webcam:**", file=arquivo)
             return
 
-        async with estado.CAMERA_LOCK:
-            foto_bytes = await asyncio.to_thread(acao_capturar_webcam)
-
-            nome_agenda = next(
-                (nome.capitalize() for nome, uid in estado.CONTATOS.items() if uid == message.author.id),
-                message.author.display_name
-            )
-
-            aviso_contato = await message.channel.send("⏳ Aguardando autorização...")
-
-            eu = await estado.BOT_CLIENT.fetch_user(MEU_USUARIO_ID)
-            dm_dono = eu.dm_channel or await eu.create_dm()
-
-            arquivo_dono = discord.File(fp=io.BytesIO(foto_bytes), filename="webcam.jpg")
-            await dm_dono.send(
-                content=(
-                    f"📷 **{nome_agenda}** (`{message.author.name}`) pediu uma foto da câmera.\n"
-                    f"Posso mandar para essa pessoa? Responda **`s`** ou **`n`** *(expira em 60s)*:"
-                ),
-                file=arquivo_dono
-            )
-
-            def check_resposta(m):
-                return (
-                    m.author.id == MEU_USUARIO_ID
-                    and m.channel.id == dm_dono.id
-                    and m.content.strip().lower() in ("s", "n")
-                )
-
-            try:
-                resposta = await estado.BOT_CLIENT.wait_for("message", check=check_resposta, timeout=60.0)
-                decisao = resposta.content.strip().lower()
-                origem = obter_origem_canal(message.channel)
-
-                if decisao == "s":
-                    arquivo_contato = discord.File(fp=io.BytesIO(foto_bytes), filename="webcam.jpg")
-                    await message.channel.send(content="📷 **Foto da webcam:**", file=arquivo_contato)
-                    await aviso_contato.delete()
-                    await dm_dono.send(f"✅ Foto enviada para **{nome_agenda}**.")
-                    await asyncio.to_thread(
-                        registrar_resposta_contato,
-                        message.author.id,
-                        origem,
-                        "📷 **Foto da webcam:**",
-                        ["webcam.jpg"],
-                    )
-                else:
-                    msg_recusa = "🚫 Pedido de câmera recusado."
-                    await aviso_contato.edit(content=msg_recusa)
-                    await dm_dono.send(f"❌ Envio recusado para **{nome_agenda}**.")
-                    await asyncio.to_thread(
-                        registrar_resposta_contato,
-                        message.author.id,
-                        origem,
-                        msg_recusa,
-                    )
-
-            except asyncio.TimeoutError:
-                msg_timeout = "⌛ Tempo esgotado (sem resposta)."
-                await aviso_contato.edit(content=msg_timeout)
-                await dm_dono.send(f"⌛ Tempo esgotado para o pedido de **{nome_agenda}** (foto não enviada).")
-                await asyncio.to_thread(
-                    registrar_resposta_contato,
-                    message.author.id,
-                    obter_origem_canal(message.channel),
-                    msg_timeout,
-                )
+        await solicitar_foto_autorizada(
+            message.author.id,
+            message.channel,
+            message.author.display_name,
+            message.author.name,
+        )
 
     except Exception as e:
         msg_erro = f"⚠️ Erro ao capturar webcam: `{e}`"
@@ -221,7 +236,6 @@ async def processar_comando_camera(message):
                 obter_origem_canal(message.channel),
                 msg_erro,
             )
-
 
 async def enviar_camera_usuario(user_id):
     import discord
