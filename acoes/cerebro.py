@@ -21,6 +21,7 @@ from config import (
 )
 
 from acoes import gemini_chaves
+from acoes.transcricao import transcrever, buscar_contato
 
 _CHAVES_GEMINI = [k for k in (GEMINI_API_KEYS or [GEMINI_API_KEY]) if k]
 
@@ -156,7 +157,7 @@ DECL_TIRAR_FOTO_WEBCAM_CONTATO = {
 DECLARACOES_APENAS_DONO = [
     {
         "name": "abrir_programa",
-        "description": "Abre um programa, jogo ou aplicativo no PC (ex: opera, opera gx, vscode, steam, spotify, discord, obs, terminal, calculadora, minecraft).",
+        "description": "Abre um programa, jogo ou aplicativo no PC (ex: opera, opera gx, vscode, steam, spotify, discord, obs, terminal, calculadora, minecraft). NÃO USE PARA SITES ou links (use abrir_link).",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -277,6 +278,17 @@ DECLARACOES_APENAS_DONO = [
             "required": ["url"],
         },
     },
+        {
+        "name": "abrir_link",
+        "description": "Abre um link no navegador do PC. Use SOMENTE com um URL real que já apareceu nos resultados de pesquisar_web ou na conversa. Nunca invente ou adivinhe URLs. Para 'abrir um site de X': primeiro chame pesquisar_web, depois abrir_link com o URL do melhor resultado.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "url": {"type": "STRING", "description": "URL completo do link."}
+            },
+            "required": ["url"],
+        },
+    },
     {
         "name": "copiar_oswaldo",
         "description": "Compacta a pasta do código do Oswaldo em .zip e copia para a área de transferência do Windows.",
@@ -371,6 +383,7 @@ def _executar_ferramenta(nome_fn, args, user_id, nome_pessoa):
         acao_modo_energia,
         acao_desligar,
         acao_cancelar_desligamento,
+        acao_abrir_link,
         acao_reiniciar,
     )
     from acoes.captura import (
@@ -410,7 +423,10 @@ def _executar_ferramenta(nome_fn, args, user_id, nome_pessoa):
         if nome_fn == "abrir_programa":
             nome = str(args.get("nome", "")).strip()
             return acao_abrir_programa(nome)
-
+        
+        if nome_fn == "abrir_link":
+            return acao_abrir_link(args.get("url", ""))
+        
         if nome_fn == "fechar_programa":
             nome = str(args.get("nome", "")).strip()
             return acao_fechar_programa(nome)
@@ -793,7 +809,8 @@ def _pesquisar_web(consulta, max_resultados=5):
     def _buscar(extra):
         corpo = {
             "query": consulta,
-            "search_depth": "basic",
+            "search_depth": "advanced",
+            "include_published_date": True,
             "max_results": max_resultados,
             "include_answer": "basic",
         }
@@ -1065,6 +1082,8 @@ def responder_ia(texto, sessao="principal", user_id=MEU_USUARIO_ID, nome_pessoa=
         resposta_texto = None
         passo = 0
 
+        FERRAMENTAS_LEITURA = {"status_pc", "listar_programas_abertos"}
+
         while True:
             if resultado["tipo"] != "tools":
                 resposta_texto = resultado["conteudo"]
@@ -1073,10 +1092,13 @@ def responder_ia(texto, sessao="principal", user_id=MEU_USUARIO_ID, nome_pessoa=
                 break
 
             passo += 1
-            buscou = False
+            buscou_web = False
+            leu_sistema = False
 
             for chamada in resultado["chamadas"]:
-                if chamada["nome"] == "pesquisar_web":
+                nome_fn = chamada["nome"]
+
+                if nome_fn == "pesquisar_web":
                     consulta = str(chamada["args"].get("consulta", "")).strip()
                     try:
                         achados = _pesquisar_web(consulta)
@@ -1085,25 +1107,38 @@ def responder_ia(texto, sessao="principal", user_id=MEU_USUARIO_ID, nome_pessoa=
                         achados = f"(a busca falhou: {e})"
                     fontes_busca += f"[{consulta}]\n{achados}\n"
                     contexto += f"\n\n[Resultados da web para '{consulta}':\n{achados or '(nenhum resultado)'}\n]"
-                    buscou = True
+                    buscou_web = True
                 else:
                     saida = _executar_ferramenta(
-                        chamada["nome"],
+                        nome_fn,
                         chamada["args"],
                         user_id=user_id,
                         nome_pessoa=nome_pessoa,
                     )
-                    saidas_acao.append(saida)
-                    contexto += f"\n\n[Ação '{chamada['nome']}' já executada: {saida}]"
+                    if nome_fn in FERRAMENTAS_LEITURA:
+                        contexto += f"\n\n[Leitura interna de '{nome_fn}':\n{saida}\n]"
+                        leu_sistema = True
+                    else:
+                        saidas_acao.append(saida)
+                        contexto += f"\n\n[Ação '{nome_fn}' já executada: {saida}]"
 
-            if not buscou:
-                break  # só ações: a resposta ao usuário são as saídas delas
+            if not (buscou_web or leu_sistema):
+                break
 
-            instrucao = (
-                "\n\nResponda usando SOMENTE os resultados acima. Se não bastarem, você pode pesquisar de novo "
-                "com outras palavras ou chamar uma ferramenta para concluir o pedido (não repita ações já executadas). "
-                "Se não encontrar, diga que não achou e NÃO invente nada. Se houver link relevante, inclua."
-            )
+            instrucoes = []
+            if buscou_web:
+                instrucoes.append(
+                    "Responda usando SOMENTE os resultados acima. Se não bastarem, você pode pesquisar de novo "
+                    "com outras palavras ou chamar uma ferramenta para concluir o pedido (não repita ações já executadas). "
+                    "Se não encontrar, diga que não achou e NÃO invente nada. Se houver link relevante, inclua."
+                )
+            if leu_sistema:
+                instrucoes.append(
+                    "Use os dados lidos do PC acima para responder apenas ao que foi perguntado, de forma curta e natural "
+                    "(não despeje o bloco bruto de status/lista se não foi pedido). Se precisar, chame outra ferramenta para concluir o pedido."
+                )
+
+            instrucao = "\n\n" + " ".join(instrucoes)
             print(f"[IA] Passo {passo}/{MAX_PASSOS} do laço de ferramentas")
             resultado, modelo_usado = _executar_ia_com_fallback(
                 historico,

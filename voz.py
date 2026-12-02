@@ -29,6 +29,7 @@ from acoes.captura import (
 from acoes.midia import acao_tocar_spotify
 from acoes.ia_utils import acao_traduzir, obter_previsao
 from acoes.cerebro import responder_ia
+from acoes.transcricao import transcrever, buscar_contato
 
 
 def tocar_bip(frequencia=800, duracao=0.15):
@@ -151,6 +152,7 @@ def gravar_ate_silencio(taxa_amostragem=16000, silencio_fim=1.2, timeout_inicio=
 
     return np.concatenate(blocos, axis=0)
 
+
 def ouvir_e_processar():
     estado.CONTATOS, estado.CIDADES_CONTATOS = carregar_agenda()
 
@@ -170,8 +172,7 @@ def ouvir_e_processar():
 
         tocar_bip(550, 0.15)
 
-        audio_data = sr.AudioData(gravacao.tobytes(), taxa_amostragem, 2)
-        texto = reconhecedor.recognize_google(audio_data, language="pt-BR").strip()
+        texto = transcrever(gravacao, taxa_amostragem)
         print(f"    -> Transcrito: '{texto}'")
 
         comando = texto.strip()
@@ -253,7 +254,7 @@ def ouvir_e_processar():
                     nome_limpo = match_fim.group(1).strip()
                     tela_num = mapa_telas.get(match_fim.group(2))
 
-                user_id = estado.CONTATOS.get(nome_limpo)
+                user_id = buscar_contato(nome_limpo, estado.CONTATOS)
                 if user_id and estado.BOT_LOOP:
                     asyncio.run_coroutine_threadsafe(
                         enviar_print_usuario(user_id, tela=tela_num),
@@ -313,7 +314,7 @@ def ouvir_e_processar():
 
             if nome_contato:
                 nome_limpo = nome_contato.strip().lower().rstrip("?.!")
-                user_id = estado.CONTATOS.get(nome_limpo)
+                user_id = buscar_contato(nome_limpo, estado.CONTATOS)
                 if user_id and estado.BOT_LOOP:
                     asyncio.run_coroutine_threadsafe(
                         enviar_camera_usuario(user_id),
@@ -338,7 +339,7 @@ def ouvir_e_processar():
 
             if nome_contato:
                 nome_limpo = nome_contato.strip().lower().rstrip("?.!")
-                user_id = estado.CONTATOS.get(nome_limpo)
+                user_id = buscar_contato(nome_limpo, estado.CONTATOS)
                 if user_id and estado.BOT_LOOP:
                     asyncio.run_coroutine_threadsafe(
                         enviar_clipboard_usuario(user_id),
@@ -353,7 +354,7 @@ def ouvir_e_processar():
                 )
             return
 
-        match_abrir = re.match(r'^abr(?:ir|a)\s+(?:o\s+|a\s+)?(.+)$', comando, re.IGNORECASE)
+        match_abrir = re.match(r'^abr(?:ir|a|e)\s+(?:o\s+|a\s+)?(.+)$', comando, re.IGNORECASE)
         if match_abrir:
             programa = match_abrir.group(1).strip().rstrip("?.!")
             threading.Thread(

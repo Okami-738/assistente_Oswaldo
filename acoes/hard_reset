@@ -1,7 +1,0 @@
-Stop-ScheduledTask -TaskName "Oswaldo" -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1; Start-ScheduledTask -TaskName "Oswaldo"
-
-//esse aqui é se deu ruim mesmo
-Stop-ScheduledTask -TaskName "Oswaldo" -ErrorAction SilentlyContinue
-Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe'" | Where-Object { $_.CommandLine -match "main\.pyw" } | Invoke-CimMethod -MethodName Terminate | Out-Null
-Start-Sleep -Seconds 1
-Start-ScheduledTask -TaskName "Oswaldo"

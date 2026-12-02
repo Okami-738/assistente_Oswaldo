@@ -4,7 +4,10 @@ import re
 import time
 import subprocess
 import ctypes
+import webbrowser
+
 from ctypes import wintypes
+from urllib.parse import urlparse
 
 from config import PASTA_ATUAL, carregar_programas
 
@@ -18,10 +21,14 @@ def acao_abrir_programa(nome_falado):
 
     caminho = programas.get(nome_busca)
     nome_encontrado = nome_busca
-
     if not caminho:
+        nome_sem_espaco = nome_busca.replace(" ", "")
         for chave, valor in programas.items():
-            if chave in nome_busca or nome_busca in chave:
+            if (
+                chave in nome_busca
+                or nome_busca in chave
+                or chave.replace(" ", "") == nome_sem_espaco
+            ):
                 caminho = valor
                 nome_encontrado = chave
                 break
@@ -40,6 +47,25 @@ def acao_abrir_programa(nome_falado):
     except Exception as e:
         return f"⚠️ Erro ao abrir **`{nome_encontrado}`**: `{e}`"
 
+def acao_abrir_link(url):
+    url = str(url).strip().strip("\"'<>").rstrip(".,;!?")
+    if url and not re.match(r"^[a-z][a-z0-9+.-]*://", url, re.IGNORECASE):
+        url = "https://" + url
+    p = urlparse(url)
+    if " " in url or p.scheme not in ("http", "https") or "." not in p.netloc:
+        return f"⚠️ Link inválido: `{url}`"
+    try:
+        exe = os.path.expandvars(carregar_programas().get("navegador", "").strip('"'))
+        if exe and os.path.exists(exe):
+            subprocess.Popen([exe, url], creationflags=0x08000000)
+            via = os.path.basename(exe)
+        else:
+            webbrowser.open(url)
+            via = "navegador padrão"
+        print(f"[Sistema] Abrindo link: {url} ({via})")
+        return f"🌐 **Abrindo:** <{url}>"
+    except Exception as e:
+        return f"⚠️ Erro ao abrir o link: `{e}`"
 
 def _medir_cpu_e_gpu_windows():
     class FILETIME(ctypes.Structure):
