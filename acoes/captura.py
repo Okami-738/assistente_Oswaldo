@@ -63,6 +63,7 @@ async def enviar_print_usuario(user_id, tela=None, canal_feedback=None):
 
         usuario = await estado.BOT_CLIENT.fetch_user(user_id)
         imagens = acao_capturar_telas(tela=tela)
+        estado.guardar_resultado("tirar_print", "imagens", imagens)
         arquivos = [
             discord.File(fp=io.BytesIO(dados), filename=nome)
             for nome, dados in imagens
@@ -379,6 +380,49 @@ async def enviar_clipboard_usuario(user_id):
         enviar_pv("❌ Não consegui mandar DM (a pessoa bloqueou DMs ou não divide nenhum servidor com o bot).")
     except Exception as e:
         enviar_pv(f"⚠️ Erro ao colar conteúdo: `{e}`")
+
+async def enviar_resultado_usuario(user_id, chave):
+    import discord
+
+    item = estado.pegar_resultado(chave)
+    if not item:
+        enviar_pv("⚠️ Esse resultado expirou antes de eu enviar. Gere de novo e peça outra vez.")
+        return
+
+    try:
+        usuario = await estado.BOT_CLIENT.fetch_user(user_id)
+        eh_proprio = (user_id == MEU_USUARIO_ID)
+
+        if item["tipo"] == "texto":
+            cabecalho = "" if eh_proprio else "**do okami:**\n"
+            texto = item["dados"]
+            if len(cabecalho) + len(texto) <= 2000:
+                enviado, anexos = f"{cabecalho}{texto}", None
+                await usuario.send(content=enviado)
+            else:
+                arquivo = discord.File(fp=io.BytesIO(texto.encode("utf-8")), filename="resultado.txt")
+                enviado, anexos = cabecalho.strip() or "📄", ["resultado.txt"]
+                await usuario.send(content=enviado, file=arquivo)
+            descricao = "o texto"
+        else:
+            imagens = item["dados"]
+            if not eh_proprio:
+                imagens = imagens[:1]   # contato só recebe a tela 1, igual ao enviar_print_usuario
+            arquivos = [discord.File(fp=io.BytesIO(d), filename=n) for n, d in imagens]
+            enviado = "🖥️ **Captura de tela:**" if eh_proprio else "**print do okami:**"
+            await usuario.send(content=enviado, files=arquivos)
+            anexos = [n for n, _ in imagens]
+            descricao = "o print"
+
+        await asyncio.to_thread(registrar_resposta_contato, user_id, "DM", enviado, anexos)
+        if not eh_proprio:
+            enviar_pv(f"✅ Enviei {descricao} na DM de **{usuario.name}**.")
+
+    except discord.Forbidden:
+        enviar_pv("❌ Não consegui mandar DM (a pessoa bloqueou DMs ou não divide nenhum servidor com o bot).")
+    except Exception as e:
+        print(f"[ERRO DM Resultado]: {e}")
+        enviar_pv(f"⚠️ Erro ao enviar o resultado: `{e}`")
 
 def acao_copiar_oswaldo():
     try:

@@ -68,7 +68,7 @@ Regras:
 - Se a pesquisa mostrar mais de uma série ou canal possível para o nome citado, diga as opções e pergunte qual a pessoa quer. Não misture informações de séries diferentes.
 
 Limitações (OBRIGATÓRIO):
-- Você NÃO consegue escrever ou enviar mensagens de texto livres ou recados para outras pessoas por conta própria (exceto quando estiver usando as ferramentas oficiais de foto, print ou área de transferência).
+- Você NÃO consegue escrever ou enviar mensagens de texto livres ou recados para outras pessoas por conta própria. O único conteúdo que você pode enviar a outra pessoa são resultados já gerados por ferramentas (enviar_resultado, foto, print ou área de transferência).
 - Se alguém pedir para você mandar um recado escrito, avisar ou chamar outra pessoa, diga de forma fofa e sincera que não consegue enviar mensagens para os outros.
 """
 
@@ -256,6 +256,18 @@ DECLARACOES_APENAS_DONO = [
             },
         },
     },
+        {
+        "name": "enviar_resultado",
+        "description": "Envia na DM de um contato um resultado que já foi gerado antes: a lista de programas abertos, o status do PC ou o último print. Envia só o conteúdo guardado, nunca texto escrito por você. Para um print NOVO use tirar_print com para_contato. Se o resultado não estiver guardado, gere-o antes (listar_programas_abertos ou status_pc) e então envie.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "qual": {"type": "STRING", "description": "O que enviar: 'programas_abertos', 'status_pc' ou 'print'."},
+                "para_contato": {"type": "STRING", "description": "Nome do contato da agenda que vai receber."},
+            },
+            "required": ["qual", "para_contato"],
+        },
+    },
     {
         "name": "traduzir_clipboard",
         "description": "Traduz o texto que está atualmente copiado na área de transferência do PC (entre português e inglês).",
@@ -347,6 +359,11 @@ def _usuario_pode_musica(user_id):
     estado.PERMISSOES_MUSICA = carregar_permissoes_musica()
     return bool(estado.PERMISSOES_MUSICA.get(user_id, False))
 
+_RESULTADOS_ENVIAVEIS = {
+    "programas_abertos": "listar_programas_abertos",
+    "status_pc": "status_pc",
+    "print": "tirar_print",
+}
 
 def _resolver_destino_contato(nome_contato):
     if not nome_contato:
@@ -354,7 +371,8 @@ def _resolver_destino_contato(nome_contato):
     alvo = str(nome_contato).strip().lower()
     if alvo in ("eu", "okami", "gustavo", "mim"):
         return MEU_USUARIO_ID, None
-    uid = estado.CONTATOS.get(alvo)
+    from acoes.transcricao import buscar_contato
+    uid = buscar_contato(alvo, estado.CONTATOS)
     if not uid:
         return None, f"⚠️ Contato `{alvo}` não encontrado na agenda."
     return uid, None
@@ -391,6 +409,7 @@ def _executar_ferramenta(nome_fn, args, user_id, nome_pessoa):
         enviar_camera_usuario,
         solicitar_foto_autorizada_dm,   # <-- nova
         enviar_clipboard_usuario,
+        enviar_resultado_usuario,
         acao_copiar_oswaldo,
     )
     from acoes.midia import acao_tocar_spotify, acao_assistir_youtube
@@ -488,6 +507,23 @@ def _executar_ferramenta(nome_fn, args, user_id, nome_pessoa):
                 estado.BOT_LOOP,
             )
             return "📋 **Enviando conteúdo da área de transferência...**"
+        
+        if nome_fn == "enviar_resultado":
+            if not estado.BOT_LOOP:
+                return "⚠️ Bot do Discord ainda não está conectado."
+            chave = _RESULTADOS_ENVIAVEIS.get(str(args.get("qual", "")).strip().lower())
+            if not chave:
+                return "⚠️ Só consigo enviar: programas_abertos, status_pc ou print."
+            if not estado.pegar_resultado(chave):
+                return "⚠️ Não tenho esse resultado guardado (ou já expirou). Gere de novo antes de enviar."
+            destino_id, erro = _resolver_destino_contato(args.get("para_contato"))
+            if erro:
+                return erro
+            asyncio.run_coroutine_threadsafe(
+                enviar_resultado_usuario(destino_id, chave),
+                estado.BOT_LOOP,
+            )
+            return "📨 **Enviando o resultado...**"
 
         if nome_fn == "traduzir_clipboard":
             return acao_traduzir()
@@ -1002,10 +1038,33 @@ def _lock_com_timeout(lock, timeout=60):
             lock.release()
 
 
-_PEDIDO_DE_ACAO = re.compile(
-    r"\b(foto|c[aâ]mera|webcam|print|abr[aei]\w*|fech[aei]\w*|toca\w*|coloca\w*|m[uú]sica|previs[aã]o|lembr\w*|desliga\w*|reinicia\w*|cancela\w*)",
-    re.IGNORECASE,
-)
+_PALAVRAS_ACAO = [
+    # câmera e captura de tela
+    r"foto", r"c[aâ]mera", r"webcam", r"print", r"captur\w*", r"screenshot", r"tir[ae]\w*",
+
+    # abrir, fechar e executar programas
+    r"abr[aei]\w*", r"fech[aei]\w*", r"inici[ae]\w*", r"execut[ae]\w*", r"encerr[ae]\w*", "abrindo", "abrindo", "abrir", "fechando", "fechar", "iniciando", "iniciar", "executando", "executar",
+
+    # música e mídia
+    r"toca\w*", r"toque", r"coloca\w*", r"p[oõ]e\b", r"ouvir", r"ouve\b",
+    r"m[uú]sica", r"pausa\w*", r"pula\w*", r"volume", r"assist\w*",
+
+    # energia e sistema
+    r"desliga\w*", r"reinicia\w*", r"cancela\w*", r"hibern\w*", r"bloquei\w*",
+    r"modo", r"desempenho", r"economia", r"ativ[aeo]\w*", r"desativ\w*",
+
+    # envio e área de transferência
+    r"mand[aeo]\w*", r"envi[aeo]\w*", r"cop(?:iar|ia|ie)\b", r"col(?:ar|a|e)\b",
+
+    # lembretes e avisos
+    r"lembr\w*", r"avis[ae]\w*",
+
+    # web, informações e tradução
+    r"previs[aã]o", r"pesquis\w*", r"procur[ae]\w*", r"traduz\w*",
+    r"status", r"programas",
+]
+
+_PEDIDO_DE_ACAO = re.compile(r"\b(?:" + "|".join(_PALAVRAS_ACAO) + r")", re.IGNORECASE)
 _PROMETEU_ACAO = re.compile(
     r"\b(vou|vô|deixa eu|já|to|tô|estou|pronto|feito|enviei|mandei|abri|fechei|toquei|tirei|coloquei)\b",
     re.IGNORECASE,
@@ -1014,7 +1073,7 @@ _PEDE_INFO_ATUAL = re.compile(
     r"\b(lan[cç]ou|lan[cç]amento|saiu|not[ií]cia|pre[cç]o|resultado do|temporada|epis[oó]dio|ep\b|quantos ep|link|assistir)",
     re.IGNORECASE,
 )
-
+_CHAMADA_VAZADA = re.compile(r"<call:|default_api", re.IGNORECASE)
 
 def responder_ia(texto, sessao="principal", user_id=MEU_USUARIO_ID, nome_pessoa=None):
     texto = texto.strip()
@@ -1047,8 +1106,10 @@ def responder_ia(texto, sessao="principal", user_id=MEU_USUARIO_ID, nome_pessoa=
         if (
             resultado["tipo"] == "texto"
             and ferramentas
-            and _PEDIDO_DE_ACAO.search(texto)
-            and _PROMETEU_ACAO.search(resultado["conteudo"])
+            and (
+                _CHAMADA_VAZADA.search(resultado["conteudo"])
+                or (_PEDIDO_DE_ACAO.search(texto) and _PROMETEU_ACAO.search(resultado["conteudo"]))
+            )
         ):
             print("[IA] Prometeu ação sem chamar função; reenviando com ferramenta forçada")
             r2, m2 = _executar_ia_com_fallback(
@@ -1073,6 +1134,13 @@ def responder_ia(texto, sessao="principal", user_id=MEU_USUARIO_ID, nome_pessoa=
             )
             if r2 is not None and r2["tipo"] == "tools":
                 resultado, modelo_usado = r2, m2
+
+                # tentando corrigir chamada
+        if resultado["tipo"] == "texto" and _CHAMADA_VAZADA.search(resultado["conteudo"]):
+            print("[IA] Chamada de função vazada como texto e o reenvio não resolveu")
+            resultado["conteudo"] = "⚠️ Não consegui executar isso agora, tenta de novo?"
+
+        print(f"[IA] Respondido por: {modelo_usado}")
 
         print(f"[IA] Respondido por: {modelo_usado}")
         fontes_busca = ""
@@ -1116,6 +1184,8 @@ def responder_ia(texto, sessao="principal", user_id=MEU_USUARIO_ID, nome_pessoa=
                         nome_pessoa=nome_pessoa,
                     )
                     if nome_fn in FERRAMENTAS_LEITURA:
+                        if not str(saida).startswith("⚠️"):
+                            estado.guardar_resultado(nome_fn, "texto", saida)
                         contexto += f"\n\n[Leitura interna de '{nome_fn}':\n{saida}\n]"
                         leu_sistema = True
                     else:
