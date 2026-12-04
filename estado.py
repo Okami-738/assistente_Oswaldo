@@ -1,8 +1,8 @@
 import threading
-from config import carregar_agenda, carregar_permissoes_musica
+from config import carregar_agenda, carregar_permissoes_musica, carregar_permissoes_luz
 import time
 import threading
-from config import carregar_agenda, carregar_permissoes_musica
+from config import carregar_agenda, carregar_permissoes_musica, carregar_permissoes_luz
 
 lock_historico = threading.Lock()
 lock_arquivo = threading.Lock()
@@ -17,6 +17,7 @@ CAMERA_LOCK = None
 
 CONTATOS, CIDADES_CONTATOS = carregar_agenda()
 PERMISSOES_MUSICA = carregar_permissoes_musica()
+PERMISSOES_LUZ = carregar_permissoes_luz()
 
 # --- Resultados recentes, para "manda isso pro N/A" ---
 RESULTADOS_TTL = 30 * 60        # segundos que um resultado fica guardado

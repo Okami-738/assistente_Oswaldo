@@ -5,6 +5,8 @@ config.py
 config/
 .mnemosine/
 historico_contatos/
+devices.json
+
 
 # ==========================================
 # LOGS E ARQUIVOS TEMPORÁRIOS

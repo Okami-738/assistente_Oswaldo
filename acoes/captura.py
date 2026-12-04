@@ -458,3 +458,76 @@ def acao_copiar_oswaldo():
         return "📦 **Pasta `oswaldo_org` compactada e copiada para a área de transferência!**"
     except Exception as e:
         return f"⚠️ Erro ao copiar Oswaldo: `{e}`"
+
+
+def _para_jpeg(img, largura_max=1600):
+    from PIL import Image
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    if img.width > largura_max:
+        img = img.resize((largura_max, int(img.height * largura_max / img.width)), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def acao_olhar_tela(pergunta="O que está na tela?", origem="tela", monitor=1):
+    from PIL import Image
+    from acoes.cerebro import descrever_imagem_gemini
+    from acoes.ia_utils import descrever_imagem_local
+
+    try:
+        jpeg = None
+        texto_extra = ""
+
+        if origem == "clipboard":
+            tipo, dados = acao_ler_clipboard()
+            if tipo == "imagem":
+                jpeg = _para_jpeg(Image.open(io.BytesIO(dados)))
+            elif tipo == "arquivos":
+                for caminho in dados:
+                    try:
+                        jpeg = _para_jpeg(Image.open(caminho))
+                        break
+                    except Exception:
+                        continue
+                if jpeg is None:
+                    return "⚠️ Os arquivos copiados não são imagens."
+            elif tipo == "texto":
+                texto_extra = f"\n\nTexto copiado pelo usuário:\n{dados[:6000]}"
+            else:
+                return "⚠️ A área de transferência está vazia."
+        else:
+            try:
+                imagens = acao_capturar_telas(int(monitor))   # mesma numeração do !print
+            except ValueError as e:
+                return f"⚠️ {e}"
+            jpeg = _para_jpeg(Image.open(io.BytesIO(imagens[0][1])))
+
+        prompt = (
+            "Analise o conteúdo capturado do computador do Okami e responda ao pedido abaixo. "
+            "Transcreva fielmente mensagens de erro, trechos de código e textos relevantes; "
+            "não invente o que não estiver legível. Responda em português, direto, "
+            "com no máximo uns 1500 caracteres.\n\n"
+            f"Pedido: {pergunta}{texto_extra}"
+        )
+        sistema = (
+            "Você é Oswaldo, assistente do Okami/Gustavo. Analisa telas e imagens com precisão técnica, "
+            "em português brasileiro, sem enrolação. Mantenha só um toque curto de simpatia."
+        )
+
+        texto, modelo = descrever_imagem_gemini(jpeg, prompt, max_tokens=1500, prompt_sistema=sistema)
+        if texto:
+            print(f"[Olhar tela] analisado por {modelo}")
+        elif jpeg is not None:
+            print("[Olhar tela] FALLBACK: Gemini indisponível, usando modelo local")
+            try:
+                texto = descrever_imagem_local(jpeg, prompt=prompt)
+            except Exception as e:
+                print(f"[AVISO Visão local]: {e}")
+
+        if not texto:
+            return "⚠️ Não consegui analisar agora (modelos indisponíveis)."
+        return texto if len(texto) <= 1900 else texto[:1900].rstrip() + "…"
+    except Exception as e:
+        return f"⚠️ Erro ao capturar/analisar a tela: `{e}`"

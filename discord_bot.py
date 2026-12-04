@@ -15,10 +15,13 @@ from config import (
     carregar_programas,
     carregar_permissoes_musica,
     alternar_permissao_musica,
+    carregar_permissoes_luz,
+    alternar_permissao_luz,
 )
 import estado
 estado.CONTATOS, estado.CIDADES_CONTATOS = carregar_agenda()
 estado.PERMISSOES_MUSICA = carregar_permissoes_musica()
+estado.PERMISSOES_LUZ = carregar_permissoes_luz()
 from acoes.cerebro import responder_ia
 
 
@@ -457,6 +460,24 @@ def iniciar_bot_discord():
 
 
 
+        if comando == "!luz" or comando.startswith("!luz "):
+            if not eh_dono and not estado.PERMISSOES_LUZ.get(message.author.id, False):
+                await _enviar_e_registrar_contato(
+                    message.channel,
+                    message.author.id,
+                    "🚫 Você não tem permissão para controlar a luz."
+                )
+                return
+
+            from acoes.casa import acao_controlar_luz
+            partes = comando.split()
+            mapa_acao = {"on": "ligar", "ligar": "ligar", "off": "desligar", "desligar": "desligar"}
+            acao = mapa_acao.get(partes[1], "alternar") if len(partes) > 1 else "alternar"
+            comodo = partes[2] if len(partes) > 2 else "quarto"
+            resposta = await asyncio.to_thread(acao_controlar_luz, acao, comodo)
+            await _enviar_e_registrar_contato(message.channel, message.author.id, resposta)
+            return
+
         # Daqui para baixo, APENAS você pode executar os comandos
         if not eh_dono:
             return
@@ -482,15 +503,6 @@ def iniciar_bot_discord():
         elif comando == "!desligar":
             await message.channel.send(acao_desligar())
 
-        elif comando == "!luz" or comando.startswith("!luz "):
-            from acoes.casa import acao_controlar_luz
-            partes = comando.split()
-            mapa_acao = {"on": "ligar", "ligar": "ligar", "off": "desligar", "desligar": "desligar"}
-            acao = mapa_acao.get(partes[1], "alternar") if len(partes) > 1 else "alternar"
-            comodo = partes[2] if len(partes) > 2 else "quarto"
-            resposta = await asyncio.to_thread(acao_controlar_luz, acao, comodo)
-            await message.channel.send(resposta)
-            
         if comando == "!apagar":
             apagou = await apagar_ultima_mensagem_canal(message.channel)
             if apagou:
@@ -536,6 +548,22 @@ def iniciar_bot_discord():
                 daemon=True
             ).start()
             await message.channel.send(f"🎵 **Tocando no Spotify:** `{musica}`")
+
+        match_perm_luz = re.match(r'^!luz-([^\W\d_])$', comando)
+        if match_perm_luz:
+            nome_contato, user_id = await resolver_contato_letra(match_perm_luz.group(1), message.channel)
+            if not user_id:
+                return
+
+            novo_status = await asyncio.to_thread(alternar_permissao_luz, nome_contato)
+            if novo_status is None:
+                await message.channel.send(f"⚠️ Não consegui atualizar **`{nome_contato}`** no `contatos.json`.")
+                return
+
+            estado.PERMISSOES_LUZ[user_id] = novo_status
+            estado_txt = "✅ **PODE** controlar a luz" if novo_status else "🚫 **NÃO PODE** controlar a luz"
+            await message.channel.send(f"💡 **{nome_contato.capitalize()}:** {estado_txt}.")
+            return
 
         match_perm_musica = re.match(r'^!(?:tocar|ouvir)-([^\W\d_])$', comando)
         if match_perm_musica:
