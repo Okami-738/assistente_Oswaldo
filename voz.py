@@ -155,6 +155,7 @@ def gravar_ate_silencio(taxa_amostragem=16000, silencio_fim=1.2, timeout_inicio=
 
 def ouvir_e_processar():
     estado.CONTATOS, estado.CIDADES_CONTATOS = carregar_agenda()
+    from acoes.casa import acao_controlar_luz
 
     print("\n[1] Atalho acionado!")
     reconhecedor = sr.Recognizer()
@@ -273,7 +274,22 @@ def ouvir_e_processar():
         if match_calculo:
             processar_calculo(match_calculo.group(1))
             return
-
+        
+        match_luz = re.match(
+            r'^(ligar|liga|acender|desligar|apagar|apaga|desliga|desligue|acenda)\s+(?:a\s+|as\s+)?(?:luz|l[aâ]mpada)(?:\s+(?:do|da|de)\s+(.+))?$',
+            comando_limpo,
+            re.IGNORECASE,
+        )
+        if match_luz:
+            verbo = match_luz.group(1).lower()
+            comodo = (match_luz.group(2) or "quarto").strip()
+            acao = "ligar" if verbo in ("ligar", "acender", "acenda", "liga", "ligue", "acenda") else "desligar"
+            threading.Thread(
+                target=lambda: enviar_pv(acao_controlar_luz(acao, comodo)),
+                daemon=True,
+            ).start()
+            return
+        
         match_lembrete = re.match(r'^me\s+lembr[ae]\s+(?:de\s+)?(.+)$', comando, re.IGNORECASE)
         if match_lembrete:
             processar_lembrete(match_lembrete.group(1))

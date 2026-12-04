@@ -1,0 +1,36 @@
+{
+    "timestamp": 1796330401.6537223,
+    "devices": [
+        {
+            "id": "eb83397f7a245316acezch",
+            "ip": "192.168.0.5",
+            "active": 2,
+            "encrypt": true,
+            "productKey": "key5ckdnys3pqgec",
+            "token": true,
+            "wf_cfg": true,
+            "clientLink": 3,
+            "name": "INT NEO 1",
+            "key": "`d?}V[|&L7?9jPbg",
+            "mac": "3c:0b:59:72:61:13",
+            "ability": 0,
+            "dev_type": "default",
+            "err": "",
+            "type": "default",
+            "dps": {
+                "dps": {
+                    "1": false,
+                    "7": 0,
+                    "14": "memory",
+                    "15": "pos",
+                    "16": true,
+                    "17": "",
+                    "18": "",
+                    "19": ""
+                }
+            },
+            "origin": "broadcast",
+            "ver": "3.5"
+        }
+    ]
+}

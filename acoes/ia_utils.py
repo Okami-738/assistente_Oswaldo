@@ -140,6 +140,14 @@ def acao_descrever_situacao():
         "e mencione apenas objetos claramente iluminados ao fundo (não mencione cadeira vazia)."
     )
 
+    from acoes.cerebro import descrever_imagem_gemini   # import tardio, evita circular
+
+    texto, modelo = descrever_imagem_gemini(foto_leve, prompt)
+    if texto:
+        print(f"[Situação] descrito por {modelo}")
+        return texto
+
+    print("[Situação] FALLBACK: Gemini indisponível, usando modelo local")
     return descrever_imagem_local(foto_leve, prompt=prompt)
 
 

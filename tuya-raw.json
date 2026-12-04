@@ -1,0 +1,131 @@
+{
+    "result": [
+        {
+            "active_time": 1796329173,
+            "biz_type": 0,
+            "category": "kg",
+            "create_time": 1796326386,
+            "icon": "smart/icon/bay16081371837848vqs/9005652e01267f14ec9f65f234a15292.png",
+            "id": "eb83397f7a245316acezch",
+            "ip": "187.183.33.240",
+            "lat": "0",
+            "local_key": "`d?}V[|&L7?9jPbg",
+            "lon": "0",
+            "model": "291990365",
+            "name": "INT NEO 1",
+            "online": true,
+            "owner_id": "327396336",
+            "product_id": "a79dwkxfqdyrfgto",
+            "product_name": "INT NEO 1",
+            "status": [
+                {
+                    "code": "switch_1",
+                    "value": false
+                },
+                {
+                    "code": "countdown_1",
+                    "value": 0
+                },
+                {
+                    "code": "relay_status",
+                    "value": "last"
+                },
+                {
+                    "code": "light_mode",
+                    "value": "pos"
+                },
+                {
+                    "code": "switch_backlight",
+                    "value": true
+                },
+                {
+                    "code": "cycle_time",
+                    "value": ""
+                },
+                {
+                    "code": "random_time",
+                    "value": ""
+                },
+                {
+                    "code": "switch_inching",
+                    "value": ""
+                }
+            ],
+            "sub": false,
+            "time_zone": "-03:00",
+            "uid": "az1795811799543FzInt",
+            "update_time": 1796329175,
+            "uuid": "4c8acb27c4207eeb",
+            "mapping": {
+                "1": {
+                    "code": "switch_1",
+                    "type": "Boolean",
+                    "values": {}
+                },
+                "7": {
+                    "code": "countdown_1",
+                    "type": "Integer",
+                    "values": {
+                        "unit": "s",
+                        "min": 0,
+                        "max": 86400,
+                        "scale": 0,
+                        "step": 1
+                    }
+                },
+                "14": {
+                    "code": "relay_status",
+                    "type": "Enum",
+                    "values": {
+                        "range": [
+                            "power_off",
+                            "power_on",
+                            "last"
+                        ]
+                    }
+                },
+                "15": {
+                    "code": "light_mode",
+                    "type": "Enum",
+                    "values": {
+                        "range": [
+                            "relay",
+                            "pos",
+                            "none"
+                        ]
+                    }
+                },
+                "16": {
+                    "code": "switch_backlight",
+                    "type": "Boolean",
+                    "values": {}
+                },
+                "17": {
+                    "code": "cycle_time",
+                    "type": "String",
+                    "values": "{}"
+                },
+                "18": {
+                    "code": "random_time",
+                    "type": "String",
+                    "values": "{}"
+                },
+                "19": {
+                    "code": "switch_inching",
+                    "type": "String",
+                    "values": "{}"
+                }
+            }
+        }
+    ],
+    "success": true,
+    "t": 1796330170533,
+    "tid": "2c9a771aef5911f19d6ef6f999fee0dd",
+    "file": {
+        "name": "tuya-raw.json",
+        "description": "Full raw list of Tuya devices.",
+        "account": "q54sakdygrgyvevgqmty",
+        "date": "2026-12-03T17:36:11.545878",
+        "tinytuya": "1.21.2"
+    }
+}

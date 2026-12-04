@@ -482,6 +482,15 @@ def iniciar_bot_discord():
         elif comando == "!desligar":
             await message.channel.send(acao_desligar())
 
+        elif comando == "!luz" or comando.startswith("!luz "):
+            from acoes.casa import acao_controlar_luz
+            partes = comando.split()
+            mapa_acao = {"on": "ligar", "ligar": "ligar", "off": "desligar", "desligar": "desligar"}
+            acao = mapa_acao.get(partes[1], "alternar") if len(partes) > 1 else "alternar"
+            comodo = partes[2] if len(partes) > 2 else "quarto"
+            resposta = await asyncio.to_thread(acao_controlar_luz, acao, comodo)
+            await message.channel.send(resposta)
+            
         if comando == "!apagar":
             apagou = await apagar_ultima_mensagem_canal(message.channel)
             if apagou:

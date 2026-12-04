@@ -1,0 +1,76 @@
+[
+    {
+        "name": "INT NEO 1",
+        "id": "eb83397f7a245316acezch",
+        "key": "`d?}V[|&L7?9jPbg",
+        "mac": "3c:0b:59:72:61:13",
+        "uuid": "4c8acb27c4207eeb",
+        "category": "kg",
+        "product_name": "INT NEO 1",
+        "product_id": "a79dwkxfqdyrfgto",
+        "biz_type": 0,
+        "model": "291990365",
+        "sub": false,
+        "icon": "https://images.tuyaus.com/smart/icon/bay16081371837848vqs/9005652e01267f14ec9f65f234a15292.png",
+        "mapping": {
+            "1": {
+                "code": "switch_1",
+                "type": "Boolean",
+                "values": {}
+            },
+            "7": {
+                "code": "countdown_1",
+                "type": "Integer",
+                "values": {
+                    "unit": "s",
+                    "min": 0,
+                    "max": 86400,
+                    "scale": 0,
+                    "step": 1
+                }
+            },
+            "14": {
+                "code": "relay_status",
+                "type": "Enum",
+                "values": {
+                    "range": [
+                        "power_off",
+                        "power_on",
+                        "last"
+                    ]
+                }
+            },
+            "15": {
+                "code": "light_mode",
+                "type": "Enum",
+                "values": {
+                    "range": [
+                        "relay",
+                        "pos",
+                        "none"
+                    ]
+                }
+            },
+            "16": {
+                "code": "switch_backlight",
+                "type": "Boolean",
+                "values": {}
+            },
+            "17": {
+                "code": "cycle_time",
+                "type": "String",
+                "values": "{}"
+            },
+            "18": {
+                "code": "random_time",
+                "type": "String",
+                "values": "{}"
+            },
+            "19": {
+                "code": "switch_inching",
+                "type": "String",
+                "values": "{}"
+            }
+        }
+    }
+]

@@ -6,7 +6,7 @@ import asyncio
 from datetime import datetime
 import requests
 import ollama
-
+import base64
 import estado
 from config import (
     ARQUIVO_MEMORIA,
@@ -19,9 +19,10 @@ from config import (
     MODELO_CHAT_LOCAL,
     carregar_permissoes_musica,
 )
-
+import difflib
 from acoes import gemini_chaves
 from acoes.transcricao import transcrever, buscar_contato
+
 
 _CHAVES_GEMINI = [k for k in (GEMINI_API_KEYS or [GEMINI_API_KEY]) if k]
 
@@ -154,6 +155,11 @@ DECL_TIRAR_FOTO_WEBCAM_CONTATO = {
         "properties": {},
     },
 }
+DECL_DESCREVER_SITUACAO = {
+    "name": "descrever_situacao",
+    "description": "Tira uma foto da webcam agora e descreve o que está acontecendo na frente do PC (se há alguém, o que a pessoa está fazendo). Use para perguntas como 'o que tá na camera?', 'como tá o okami/gustavo?', 'descreva a situação?' ou 'ver minha situação'.",
+    "parameters": {"type": "OBJECT", "properties": {}},
+}
 DECLARACOES_APENAS_DONO = [
     {
         "name": "abrir_programa",
@@ -169,6 +175,25 @@ DECLARACOES_APENAS_DONO = [
             "required": ["nome"],
         },
     },
+    {
+    "name": "controlar_luz",
+    "description": "Liga, desliga ou alterna a luz do interruptor inteligente.",
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {
+            "acao": {
+                "type": "STRING",
+                "enum": ["ligar", "desligar", "alternar"],
+                "description": "Use 'ligar', 'desligar' ou 'alternar'.",
+            },
+            "nome_luz": {
+                "type": "STRING",
+                "description": "Nome do cômodo/tecla (padrão: 'quarto').",
+            },
+        },
+        "required": ["acao"],
+    },
+},
     {
         "name": "fechar_programa",
         "description": "Encerra/fecha um programa que está aberto no PC.",
@@ -378,12 +403,38 @@ def _resolver_destino_contato(nome_contato):
     return uid, None
 
 
+FERRAMENTAS_CONHECIDAS = [
+    "previsao_tempo", "tocar_spotify", "pesquisar_web", "tirar_foto_webcam",
+    "abrir_programa", "fechar_programa", "listar_programas_abertos", "status_pc",
+    "criar_lembrete", "tirar_print", "enviar_area_transferencia", "traduzir_clipboard",
+    "assistir_youtube", "abrir_link", "copiar_oswaldo", "alterar_modo_energia",
+    "desligar_pc", "cancelar_desligamento", "reiniciar_oswaldo", "controlar_luz",
+]
+
+
+def _normalizar_nome_ferramenta(nome_fn):
+    bruto = str(nome_fn or "").strip().lower()
+    if bruto in FERRAMENTAS_CONHECIDAS:
+        return bruto
+
+    limpo = re.sub(r"[^a-z0-9_]", "", bruto)
+    if limpo in FERRAMENTAS_CONHECIDAS:
+        return limpo
+
+    parecido = difflib.get_close_matches(limpo or bruto, FERRAMENTAS_CONHECIDAS, n=1, cutoff=0.75)
+    return parecido[0] if parecido else bruto
+
+
 def _executar_ferramenta(nome_fn, args, user_id, nome_pessoa):
+
+
+    
     """Valida novamente a permissão em tempo de execução e dispara a ação correspondente."""
     eh_dono = (user_id == MEU_USUARIO_ID)
-
+    nome_fn = _normalizar_nome_ferramenta(nome_fn)
+    from acoes.casa import acao_controlar_luz
     # Trava absoluta contra escalonamento de privilégio
-    ferramentas_publicas = {"previsao_tempo", "tocar_spotify", "tirar_foto_webcam", "pesquisar_web"}
+    ferramentas_publicas = {"previsao_tempo", "tocar_spotify", "tirar_foto_webcam", "pesquisar_web", "descrever_situacao"}
     if not eh_dono and nome_fn not in ferramentas_publicas:
         return "🚫 Nem vem, só o Okami pode controlar o PC dele! :^"
 
@@ -413,7 +464,7 @@ def _executar_ferramenta(nome_fn, args, user_id, nome_pessoa):
         acao_copiar_oswaldo,
     )
     from acoes.midia import acao_tocar_spotify, acao_assistir_youtube
-    from acoes.ia_utils import obter_previsao, acao_traduzir
+    from acoes.ia_utils import obter_previsao, acao_traduzir, acao_descrever_situacao
 
     print(f"[Tool Call] {nome_fn}({args}) | user_id={user_id}")
 
@@ -425,12 +476,17 @@ def _executar_ferramenta(nome_fn, args, user_id, nome_pessoa):
                 user_id=user_id,
                 nome_usuario=nome_pessoa or "",
             )
-
+        if nome_fn == "controlar_luz":
+            acao = str(args.get("acao", "alternar")).strip().lower()
+            nome_luz = str(args.get("nome_luz", "quarto")).strip()
+            return acao_controlar_luz(acao, nome_luz)
+        
         if nome_fn == "tocar_spotify":
             musica = str(args.get("musica", "")).strip()
             if not musica:
                 return "⚠️ Não entendi qual música você quer ouvir."
 
+        
             solicitante = None if eh_dono else (nome_pessoa or str(user_id))
             threading.Thread(
                 target=acao_tocar_spotify,
@@ -438,6 +494,11 @@ def _executar_ferramenta(nome_fn, args, user_id, nome_pessoa):
                 daemon=True,
             ).start()
             return f"🎵 **Buscando no Spotify:** `{musica}`"
+
+        if nome_fn == "descrever_situacao":
+            if not estado.CAMERA_ATIVA:
+                return "🚫 A câmera está desativada no momento."
+            return acao_descrever_situacao()
 
         if nome_fn == "abrir_programa":
             nome = str(args.get("nome", "")).strip()
@@ -673,7 +734,7 @@ def _montar_prompt_sistema(user_id, nome_pessoa):
     return "\n\n".join(blocos)
 
 
-def _chamar_gemini(modelo, historico, texto, prompt_sistema=PROMPT_SISTEMA, max_tokens=600, tools=None, forcar_ferramenta=False, chave_api=None, idx_chave=None):
+def _chamar_gemini(modelo, historico, texto, prompt_sistema=PROMPT_SISTEMA, max_tokens=600, tools=None, forcar_ferramenta=False, chave_api=None, idx_chave=None, imagem_jpeg=None):
     conteudos = [
         {
             "role": "model" if msg["role"] == "assistant" else "user",
@@ -681,7 +742,12 @@ def _chamar_gemini(modelo, historico, texto, prompt_sistema=PROMPT_SISTEMA, max_
         }
         for msg in historico
     ]
-    conteudos.append({"role": "user", "parts": [{"text": texto}]})
+    partes_usuario = [{"text": texto}]
+    if imagem_jpeg:
+        partes_usuario.append({
+            "inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(imagem_jpeg).decode()}
+        })
+    conteudos.append({"role": "user", "parts": partes_usuario})
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
     headers = {
@@ -810,6 +876,41 @@ def _executar_ia_com_fallback(historico, texto, prompt_sistema, max_tokens=600, 
 
     return resultado, modelo_usado
 
+def descrever_imagem_gemini(imagem_jpeg, prompt, max_tokens=300):
+    """Tenta o rodízio de chaves/modelos do Gemini com imagem. Devolve (texto, modelo) ou (None, None)."""
+    for idx, chave, modelo in gemini_chaves.combinacoes(_CHAVES_GEMINI, MODELOS_GEMINI_ROTACAO):
+        try:
+            r = _chamar_gemini(
+                modelo, [], prompt,
+                prompt_sistema="""Você é Oswaldo, assistente virtual pessoal do Okami/Gustavo.
+
+Personalidade e estilo:
+- Bobinho, fofo, animado e carinhoso, falando de um jeito simples e espontâneo como um amiguinho (nunca cite o fato de ser um cachorro).
+- Demonstre empolgação natural quando notar algo legal ou puder ajudar ("ooo deixa eu ver!", "aaaa achei!"), usando no máximo 1 emoticon (:3, :^, :D) só quando combinar.
+- A fofura é só no jeito de falar: a descrição precisa ser EXATA, útil e sem enrolação.
+
+Tarefa — Analisar e descrever a imagem:
+- Responda em português brasileiro, em 2 a 4 frases curtas (salvo se pedirem detalhes).
+- Descreva apenas o que está claramente visível na imagem (pessoas, ações, objetos, textos na tela ou ambiente).
+- NUNCA invente ou chute detalhes escuros, borrados ou cortados; se não der para ver algo direito, admita de forma fofa ("hmm tá meio escuro pra ver isso :(").
+- Vá direto ao que está na imagem, sem introduções formais ou robóticas.""",
+                max_tokens=max_tokens, chave_api=chave, idx_chave=idx, imagem_jpeg=imagem_jpeg,
+            )
+            if r["tipo"] == "texto":
+                return r["conteudo"], f"Gemini ({modelo}, chave {idx + 1})"
+        except Exception as e:
+            resp = getattr(e, "response", None)
+            status = resp.status_code if resp is not None else None
+            if status == 429:
+                if "PerDay" in (resp.text or ""):
+                    gemini_chaves.marcar_esgotado(idx, modelo)
+                else:
+                    gemini_chaves.marcar_cooldown(idx, modelo)
+            elif status in (500, 502, 503, 504):
+                gemini_chaves.marcar_cooldown(idx, modelo, 15)
+            print(f"[AVISO Gemini visão ({modelo}, chave {idx + 1})]: {e}")
+    return None, None
+
 def _obter_ferramentas_permitidas(user_id):
     """Retorna somente o subconjunto de ferramentas que o user_id tem permissão para usar."""
     if user_id == MEU_USUARIO_ID:
@@ -817,11 +918,12 @@ def _obter_ferramentas_permitidas(user_id):
             DECL_PREVISAO_TEMPO,
             DECL_PESQUISAR_WEB,
             DECL_TOCAR_SPOTIFY,
+            DECL_DESCREVER_SITUACAO,
             *DECLARACOES_APENAS_DONO,
         ]
         return [{"function_declarations": declaracoes}]
 
-    declaracoes_contato = [DECL_PREVISAO_TEMPO, DECL_PESQUISAR_WEB, DECL_TIRAR_FOTO_WEBCAM_CONTATO]
+    declaracoes_contato = [DECL_PREVISAO_TEMPO, DECL_PESQUISAR_WEB, DECL_TIRAR_FOTO_WEBCAM_CONTATO, DECL_DESCREVER_SITUACAO]
     if _usuario_pode_musica(user_id):
         declaracoes_contato.append(DECL_TOCAR_SPOTIFY)
 
@@ -1066,7 +1168,7 @@ _PALAVRAS_ACAO = [
 
 _PEDIDO_DE_ACAO = re.compile(r"\b(?:" + "|".join(_PALAVRAS_ACAO) + r")", re.IGNORECASE)
 _PROMETEU_ACAO = re.compile(
-    r"\b(vou|vô|deixa eu|já|to|tô|estou|pronto|feito|enviei|mandei|abri|fechei|toquei|tirei|coloquei)\b",
+    r"\b(luz|l[aâ]mpada|acend\w*|apag\w*|lig[aeo]\w*|vou|vô|deixa eu|já|to|tô|estou|pronto|feito|enviei|mandei|abri|fechei|toquei|tirei|coloquei|apagada)\b",
     re.IGNORECASE,
 )
 _PEDE_INFO_ATUAL = re.compile(
@@ -1142,7 +1244,6 @@ def responder_ia(texto, sessao="principal", user_id=MEU_USUARIO_ID, nome_pessoa=
 
         print(f"[IA] Respondido por: {modelo_usado}")
 
-        print(f"[IA] Respondido por: {modelo_usado}")
         fontes_busca = ""
         MAX_PASSOS = 3
         contexto = ""
