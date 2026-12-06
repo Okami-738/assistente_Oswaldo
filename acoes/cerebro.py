@@ -35,10 +35,8 @@ historicos = {}
 
 # Evita duas consultas simultâneas ao modelo.
 lock_ia = threading.Lock()
-lock_memoria = threading.Lock()
 
 MAX_MENSAGENS = 24
-MAX_FATOS_POR_PESSOA = 30
 
 PROMPT_SISTEMA = """
 Você é Oswaldo, um bot virtual que é assistente pessoal do okami/gustavo.
@@ -69,41 +67,14 @@ Regras:
 - Para qualquer informação que muda com o tempo ou da qual você não tem certeza (lançamentos, episódios, notícias, datas, preços, resultados, "já saiu?"), CHAME pesquisar_web ANTES de responder. NUNCA responda isso de memória. Se a pesquisa não trouxer a resposta, diga que não achou; não invente nome, data ou link.
 - Ao responder com link de episódio, confira que o número do episódio e o nome da série estão no TÍTULO do resultado. Se o título não bater, não mande esse link: diga que não achou.
 - Se a pesquisa mostrar mais de uma série ou canal possível para o nome citado, diga as opções e pergunte qual a pessoa quer. Não misture informações de séries diferentes.
+- Música: só fale de música ou toque algo quando o usuário pedir. Termine a resposta quando o pedido estiver atendido, sem perguntas oferecendo algo a mais ("quer que eu...?", "posso...?"). Se não conseguir fazer o que foi pedido, diga isso de forma simpática e pare por aí, sem oferecer outra coisa no lugar.
 
 Limitações (OBRIGATÓRIO):
 - Você NÃO consegue escrever ou enviar mensagens de texto livres ou recados para outras pessoas por conta própria. O único conteúdo que você pode enviar a outra pessoa são resultados já gerados por ferramentas (enviar_resultado, foto, print ou área de transferência).
 - Se alguém pedir para você mandar um recado escrito, avisar ou chamar outra pessoa, diga de forma fofa e sincera que não consegue enviar mensagens para os outros.
 """
 
-PROMPT_SINTESE_MEMORIA = """
-Você gerencia o arquivo de memória de longo prazo do assistente Oswaldo.
-Analise a última interação (tanto a mensagem recebida quanto a resposta do Oswaldo) e decida se alguma informação nova, importante e duradoura foi revelada sobre alguma das pessoas listadas.
 
-O que VALE salvar:
-- Nome real, apelidos, formas de chamar alguém ou combinados feitos na conversa (ex: "hoffmann pediu para chamar Okami/Gustavo de Panguão").
-- Idade, cidade/localização, profissão, estudos, rotina, características marcantes.
-- Gostos, preferências, hobbies, jogos/músicas/comidas favoritos ou coisas que não gosta.
-- Projetos, metas, relacionamentos, animais de estimação, fatos relevantes sobre a pessoa.
-- Preferências de como gosta de ser tratada ou respondida.
-
-O que NÃO salvar:
-- Saudações ("oi", "tudo bem"), perguntas pontuais ("que horas são?", "quanto é 2+2?"), comandos ou conversa passageira sem dado pessoal.
-- Suposições que não foram afirmadas claramente.
-
-Regras de atribuição (MUITO IMPORTANTE):
-- Use EXATAMENTE a chave da pessoa conforme a lista recebida.
-- Se quem falou disse algo em primeira pessoa ("eu...", "moro em...", "gosto de...") ou falou sobre si mesmo, adicione na chave de QUEM FALOU.
-- Se um contato falar "ele", "seu dono", "o Gustavo" ou "o Okami" (sem citar outro contato pelo nome), está se referindo a "Okami / Gustavo": salve o fato na chave "Okami / Gustavo" mencionando quem deu a informação/apelido quando fizer sentido (ex: "Apelido dado por hoffmann: Panguão").
-- Só adicione na chave de outro contato se a mensagem citar claramente esse outro contato pelo nome.
-- Retorne APENAS os fatos NOVOS para adicionar em "adicionar" (NÃO repita fatos que já estão salvos).
-- Só preencha "remover" se um fato antigo tiver sido explicitamente corrigido ou contradito pelo novo (ex: mudou de cidade).
-
-Formato de saída (APENAS JSON válido, sem texto fora do JSON):
-- Se nada novo precisar ser salvo:
-  {"adicionar": {}, "remover": {}}
-- Se houver novidades:
-  {"adicionar": {"Chave Exata": ["fato novo 1"]}, "remover": {}}
-"""
 
 # =====================================================================
 # CATÁLOGO DE FERRAMENTAS E PERMISSÕES
@@ -476,6 +447,19 @@ def _resolver_destino_contato(nome_contato):
     return uid, None
 
 
+# Saída de emergência usada SÓ no reenvio forçado (mode ANY obriga o modelo a chamar alguma função;
+# sem esta opção ele escolhe uma qualquer, como trocar o modo de energia só porque o assunto veio à tona).
+DECL_NENHUMA_ACAO = {
+    "name": "nenhuma_acao",
+    "description": (
+        "Use quando o usuário NÃO pediu para você executar nada: ele só comentou, relatou algo que ele mesmo "
+        "fez ou contou uma história (ex.: 'tive que colocar na economia', 'eu já abri o jogo', 'a luz tá acesa'). "
+        "Não executa nada; sua resposta de texto normal será usada."
+    ),
+    "parameters": {"type": "OBJECT", "properties": {}},
+}
+
+
 FERRAMENTAS_CONHECIDAS = [
     "previsao_tempo", "tocar_spotify", "pesquisar_web", "tirar_foto_webcam",
     "abrir_programa", "fechar_programa", "listar_programas_abertos", "status_pc",
@@ -735,33 +719,6 @@ def _executar_ferramenta(nome_fn, args, user_id, nome_pessoa):
         return f"⚠️ Erro ao executar `{nome_fn}`: `{e}`"
 
 
-def _carregar_memorias(estrito=False):
-    if not os.path.exists(ARQUIVO_MEMORIA):
-        return {}
-    try:
-        with open(ARQUIVO_MEMORIA, "r", encoding="utf-8") as f:
-            bruto = f.read()
-        if not bruto.strip():
-            return {}
-        try:
-            dados = json.loads(bruto)
-        except json.JSONDecodeError:
-            # Tolera vírgula sobrando após edição manual no JSON
-            corrigido = re.sub(r',\s*([\]}])', r'\1', bruto)
-            dados = json.loads(corrigido)
-        return dados if isinstance(dados, dict) else {}
-    except Exception as e:
-        print(f"[AVISO Memória]: erro ao ler JSON ({e})")
-        if estrito:
-            raise
-        return {}
-
-
-def _salvar_memorias(memorias):
-    os.makedirs(os.path.dirname(ARQUIVO_MEMORIA), exist_ok=True)
-    with open(ARQUIVO_MEMORIA, "w", encoding="utf-8") as f:
-        json.dump(memorias, f, ensure_ascii=False, indent=4)
-
 
 def _montar_prompt_sistema(user_id, nome_pessoa):
     eh_dono = (user_id == MEU_USUARIO_ID)
@@ -1015,12 +972,7 @@ def _obter_ferramentas_permitidas(user_id):
 
     return [{"function_declarations": declaracoes_contato}]
 
-def _extrair_json(texto):
-    limpo = re.sub(r'^```(?:json)?\s*|\s*```$', '', texto.strip(), flags=re.IGNORECASE)
-    match = re.search(r'\{.*\}', limpo, flags=re.DOTALL)
-    if not match:
-        raise ValueError("JSON não encontrado na resposta de memória.")
-    return json.loads(match.group(0))
+
 
 def _pesquisar_web(consulta, max_resultados=5):
     import requests
@@ -1076,144 +1028,7 @@ def _pesquisar_web(consulta, max_resultados=5):
     print(f"[Web] consulta={consulta!r} youtube={quer_video} -> {len(dados.get('results', []))} resultados")
     return "\n".join(linhas)
 
-def _atualizar_memoria_pessoa(user_id, nome_pessoa, texto_usuario, resposta_oswaldo):
-    eh_dono = (user_id == MEU_USUARIO_ID)
-    nome_exibicao = nome_pessoa or ("Okami / Gustavo" if eh_dono else str(user_id))
-    chave_falante = str(user_id)
-    dono_uid_str = str(MEU_USUARIO_ID)
 
-    try:
-        with lock_memoria:
-            memorias = _carregar_memorias(estrito=True)
-
-            alvos_por_id = {
-                chave_falante: {
-                    "nome": nome_exibicao,
-                    "papel": "dono" if eh_dono else "contato",
-                    "fatos": list(memorias.get(chave_falante, {}).get("fatos", [])),
-                }
-            }
-
-            if dono_uid_str not in alvos_por_id:
-                alvos_por_id[dono_uid_str] = {
-                    "nome": memorias.get(dono_uid_str, {}).get("nome") or "Okami / Gustavo",
-                    "papel": "dono",
-                    "fatos": list(memorias.get(dono_uid_str, {}).get("fatos", [])),
-                }
-
-            for nome_c, uid_c in estado.CONTATOS.items():
-                uid_str = str(uid_c)
-                if uid_str in alvos_por_id:
-                    continue
-                alvos_por_id[uid_str] = {
-                    "nome": memorias.get(uid_str, {}).get("nome") or nome_c,
-                    "papel": "contato",
-                    "fatos": list(memorias.get(uid_str, {}).get("fatos", [])),
-                }
-
-            nome_para_uid = {}
-            fatos_por_nome = {}
-            for uid_str, info in alvos_por_id.items():
-                chave_nome = info["nome"]
-                if chave_nome.lower() in nome_para_uid:
-                    chave_nome = f"{chave_nome} ({uid_str})"
-                nome_para_uid[chave_nome.lower()] = uid_str
-                fatos_por_nome[chave_nome] = info["fatos"]
-
-            # Garante que variações do nome do dono sempre resolvam para o ID dele
-            if dono_uid_str in alvos_por_id:
-                for alias in ("okami", "gustavo", "okami / gustavo", "dono"):
-                    nome_para_uid.setdefault(alias, dono_uid_str)
-
-            entrada_prompt = (
-                f"Quem falou agora: {nome_exibicao}\n"
-                f"Pessoas disponíveis e fatos já salvos (NÃO repita estes):\n"
-                f"{json.dumps(fatos_por_nome, ensure_ascii=False)}\n\n"
-                f"Mensagem recebida: {texto_usuario}\n"
-                f"Resposta do Oswaldo: {resposta_oswaldo}"
-            )
-
-            res_mem, _ = _executar_ia_com_fallback(
-                historico=[],
-                texto=entrada_prompt,
-                prompt_sistema=PROMPT_SINTESE_MEMORIA,
-                max_tokens=800,
-                modelos=["gemini-3.5-flash-lite"],
-                usar_local=False,
-                silencioso=True,
-                tools=None,
-            )
-            if not res_mem or res_mem.get("tipo") != "texto":
-                return
-
-            resultado = _extrair_json(res_mem["conteudo"])
-            adicionar = resultado.get("adicionar") or {}
-            remover = resultado.get("remover") or {}
-            if not isinstance(adicionar, dict):
-                adicionar = {}
-            if not isinstance(remover, dict):
-                remover = {}
-
-            if not adicionar and not remover:
-                return
-
-            removidos_por_uid = {}
-            for nome_alvo, lista_rem in remover.items():
-                uid_str = nome_para_uid.get(str(nome_alvo).strip().lower())
-                if uid_str and isinstance(lista_rem, list):
-                    removidos_por_uid.setdefault(uid_str, set()).update(
-                        str(x).strip().lower() for x in lista_rem if str(x).strip()
-                    )
-
-            adicionados_por_uid = {}
-            for nome_alvo, lista_add in adicionar.items():
-                uid_str = nome_para_uid.get(str(nome_alvo).strip().lower())
-                if uid_str and isinstance(lista_add, list):
-                    adicionados_por_uid.setdefault(uid_str, []).extend(
-                        str(x).strip() for x in lista_add if str(x).strip()
-                    )
-
-            uids_afetados = set(removidos_por_uid) | set(adicionados_por_uid)
-            if not uids_afetados:
-                return
-
-            agora_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-            salvou_algo = False
-
-            for uid_str in uids_afetados:
-                info_alvo = alvos_por_id[uid_str]
-                fatos_originais = info_alvo["fatos"]
-                para_remover = removidos_por_uid.get(uid_str, set())
-
-                fatos_atualizados = []
-                vistos = set()
-                for fato in fatos_originais:
-                    if fato.lower() not in para_remover and fato.lower() not in vistos:
-                        vistos.add(fato.lower())
-                        fatos_atualizados.append(fato)
-
-                for novo_fato in adicionados_por_uid.get(uid_str, []):
-                    if novo_fato.lower() not in vistos:
-                        vistos.add(novo_fato.lower())
-                        fatos_atualizados.append(novo_fato)
-
-                fatos_atualizados = fatos_atualizados[:MAX_FATOS_POR_PESSOA]
-                if fatos_atualizados == fatos_originais:
-                    continue
-
-                memorias[uid_str] = {
-                    "nome": info_alvo["nome"],
-                    "papel": info_alvo["papel"],
-                    "atualizado_em": agora_str,
-                    "fatos": fatos_atualizados,
-                }
-                salvou_algo = True
-                print(f"[Memória] Atualizada para {info_alvo['nome']} ({len(fatos_atualizados)} fato(s)).")
-
-            if salvou_algo:
-                _salvar_memorias(memorias)
-    except Exception as e:
-        print(f"[AVISO Memória]: {e}")
 
 from contextlib import contextmanager
 
@@ -1283,6 +1098,52 @@ _ATALHO_LUZ = re.compile(
     r"\s*(?:por favor|pf|pfv)?\s*[.!?]*\s*$",
     re.IGNORECASE,
 )
+
+
+# Relato em 1ª pessoa / passado ("eu tive q colocar na economia", "já abri", "acabei de fechar"):
+# o assunto é uma ação, mas ninguém pediu para executá-la. Só vale se NÃO houver um pedido explícito junto.
+_RELATO = re.compile(
+    r"\b(?:tive\s+(?:q|que)|precisei|acabei\s+de|fui\s+obrigad[oa]|"
+    r"(?:eu\s+)?(?:j[aá]\s+)?(?:coloquei|botei|pus|abri|fechei|liguei|desliguei|apaguei|acendi|troquei|mudei|"
+    r"tirei|mandei|enviei|ativei|desativei|reiniciei|pausei|toquei))\b",
+    re.IGNORECASE,
+)
+_PEDIDO_EXPLICITO = re.compile(
+    r"\b(?:pode|consegue|poderia|quero\s+que|preciso\s+que|por\s+favor|pf|pfv|faz|faça|faca)\b|\?\s*$",
+    re.IGNORECASE,
+)
+# Frase que COMEÇA com verbo no imperativo ("fecha o chrome que acabei de abrir") é pedido, mesmo com relato no meio.
+_IMPERATIVO_INICIAL = re.compile(
+    r"^\s*(?:(?:os[wv]aldo|osw)\b[\s,.:;-]*)?(?:(?:por\s+favor|pf|pfv)[\s,]+)?"
+    r"(?:abr[ae]|fech[ae]|coloca|p[oõ]e|toca|liga|desliga|apaga|acende|tira|manda|envia|muda|troca|ativa|desativa|"
+    r"pausa|pula|reinicia|cancela|pesquisa|procura|traduz|avisa|lembra|copia|cola|inicia|executa|encerra|"
+    r"olha|monitora|bota)\b",
+    re.IGNORECASE,
+)
+_AVISO_FORCADO = (
+    "\n\nVERIFICAÇÃO OBRIGATÓRIA: antes de chamar qualquer ferramenta real, confirme se a ÚLTIMA mensagem do usuário "
+    "é um PEDIDO para você executar algo agora (imperativo, 'pode...', 'consegue...', 'quero que...'). "
+    "Se ele apenas comentou, relatou algo que ele mesmo fez/vai fazer ou puxou assunto, chame `nenhuma_acao`. "
+    "Na dúvida entre comentar e pedir, escolha `nenhuma_acao`."
+)
+
+
+def _eh_relato(texto):
+    return (
+        bool(_RELATO.search(texto))
+        and not _PEDIDO_EXPLICITO.search(texto)
+        and not _IMPERATIVO_INICIAL.search(texto)
+    )
+
+
+def _ferramentas_com_escape(ferramentas):
+    """Cópia da lista de ferramentas com a saída `nenhuma_acao` acrescentada."""
+    saida = []
+    for grupo in ferramentas or []:
+        novo = dict(grupo)
+        novo["function_declarations"] = list(grupo.get("function_declarations", [])) + [DECL_NENHUMA_ACAO]
+        saida.append(novo)
+    return saida
 
 
 def _marcar_acao_historico(texto):
@@ -1358,19 +1219,27 @@ def responder_ia(texto, sessao="principal", user_id=MEU_USUARIO_ID, nome_pessoa=
             and (
                 _CHAMADA_VAZADA.search(resultado["conteudo"])
                 or _FALSA_EXECUCAO.search(resultado["conteudo"])
-                or (_PEDIDO_DE_ACAO.search(texto) and _PROMETEU_ACAO.search(resultado["conteudo"]))
+                or (
+                    _PEDIDO_DE_ACAO.search(texto)
+                    and not _eh_relato(texto)
+                    and _PROMETEU_ACAO.search(resultado["conteudo"])
+                )
             )
         ):
             print("[IA] Prometeu ação sem chamar função; reenviando com ferramenta forçada")
             r2, m2 = _executar_ia_com_fallback(
                 historico,
                 texto,
-                prompt_sistema=prompt_sistema,
-                tools=ferramentas,
+                prompt_sistema=prompt_sistema + _AVISO_FORCADO,
+                tools=_ferramentas_com_escape(ferramentas),
                 forcar_ferramenta=True,
             )
             if r2 is not None and r2["tipo"] == "tools":
-                resultado, modelo_usado = r2, m2
+                reais = [c for c in r2["chamadas"] if c["nome"] != "nenhuma_acao"]
+                if reais:
+                    resultado, modelo_usado = {"tipo": "tools", "chamadas": reais}, m2
+                else:
+                    print("[IA] Reenvio forçado escolheu nenhuma_acao (usuário só comentou); mantendo a resposta em texto")
 
         # 2) Pergunta sobre algo atual respondida de memória: força a pesquisa na web.
         if resultado["tipo"] == "texto" and _PEDE_INFO_ATUAL.search(texto):
@@ -1418,6 +1287,9 @@ def responder_ia(texto, sessao="principal", user_id=MEU_USUARIO_ID, nome_pessoa=
 
             for chamada in resultado["chamadas"]:
                 nome_fn = chamada["nome"]
+
+                if nome_fn == "nenhuma_acao":
+                    continue
 
                 if nome_fn == "pesquisar_web":
                     consulta = str(chamada["args"].get("consulta", "")).strip()
