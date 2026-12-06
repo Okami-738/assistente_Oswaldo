@@ -153,29 +153,12 @@ def gravar_ate_silencio(taxa_amostragem=16000, silencio_fim=1.2, timeout_inicio=
     return np.concatenate(blocos, axis=0)
 
 
-def ouvir_e_processar():
+def processar_comando_voz(texto, ia_por_padrao=False):
+    """Interpreta um comando já transcrito (voz local ou celular) e executa."""
     estado.CONTATOS, estado.CIDADES_CONTATOS = carregar_agenda()
     from acoes.casa import acao_controlar_luz
 
-    print("\n[1] Atalho acionado!")
-    reconhecedor = sr.Recognizer()
-    taxa_amostragem = 16000
-
     try:
-        tocar_bip(880, 0.15)
-        print("[2] Ouvindo...")
-        gravacao = gravar_ate_silencio(taxa_amostragem=taxa_amostragem)
-
-        if gravacao is None:
-            tocar_bip(300, 0.25)
-            print("    -> [AVISO] Nenhuma fala detectada (timeout).")
-            return
-
-        tocar_bip(550, 0.15)
-
-        texto = transcrever(gravacao, taxa_amostragem)
-        print(f"    -> Transcrito: '{texto}'")
-
         comando = texto.strip()
         comando_limpo = comando.lower().rstrip("?.! ")
 
@@ -396,9 +379,42 @@ def ouvir_e_processar():
             ).start()
             return
 
+        if ia_por_padrao and estado.IA_ATIVA:
+            print("    -> Sem comando direto; encaminhando para IA...")
+            threading.Thread(
+                target=lambda: enviar_pv(responder_ia(texto, sessao="voz")),
+                daemon=True
+            ).start()
+            return
+
         tocar_bip(300, 0.25)
         print(f"    -> [AVISO] Comando ignorado: '{texto}'")
 
+    except Exception as e:
+        print(f"[ERRO]: {e}")
+
+
+def ouvir_e_processar():
+    print("\n[1] Atalho acionado!")
+    reconhecedor = sr.Recognizer()
+    taxa_amostragem = 16000
+
+    try:
+        tocar_bip(880, 0.15)
+        print("[2] Ouvindo...")
+        gravacao = gravar_ate_silencio(taxa_amostragem=taxa_amostragem)
+
+        if gravacao is None:
+            tocar_bip(300, 0.25)
+            print("    -> [AVISO] Nenhuma fala detectada (timeout).")
+            return
+
+        tocar_bip(550, 0.15)
+
+        texto = transcrever(gravacao, taxa_amostragem)
+        print(f"    -> Transcrito: '{texto}'")
+
+        processar_comando_voz(texto)
     except sr.UnknownValueError:
         tocar_bip(300, 0.3)
         print("[ERRO] Não entendi o áudio.")

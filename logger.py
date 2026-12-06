@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 from config import PASTA_ATUAL
 
 
@@ -16,7 +17,12 @@ class LogLimitado:
 
         partes = self.buffer.split("\n")
         self.buffer = partes.pop()
-        novas_linhas = [p + "\n" for p in partes]
+        novas_linhas = []
+        for p in partes:
+            if p.strip():
+                novas_linhas.append(f"[{time.strftime('%H:%M:%S')}] {p}\n")
+            else:
+                novas_linhas.append("\n")
 
         try:
             if os.path.exists(self.caminho):

@@ -10,6 +10,7 @@ from discord_bot import iniciar_bot_discord
 from voz import tocar_bip, ouvir_e_processar
 
 
+
 def atalho_luz():
     from acoes.casa import acao_controlar_luz
     resultado = acao_controlar_luz("alternar", "quarto")

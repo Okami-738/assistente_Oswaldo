@@ -268,6 +268,11 @@ def iniciar_bot_discord():
         acao_status_sistema,
         acao_limpar_self_discord,
     )
+    from acoes.monitor import (
+        tem_monitor_aguardando,
+        responder_confirmacao_monitor,
+    )
+
 
     print("[Bot Discord] Iniciando conexão...")
     loop = asyncio.new_event_loop()
@@ -482,6 +487,14 @@ def iniciar_bot_discord():
         if not eh_dono:
             return
 
+        #verificação para aceitar ou negar a confirmação do monitor, caso haja algum aguardando
+        if message.guild is None and comando in ("s", "sim", "y", "yes", "n", "não", "nao", "no") and tem_monitor_aguardando() and not (estado.CAMERA_LOCK and estado.CAMERA_LOCK.locked()):
+                aceitou = comando in ("s", "sim", "y", "yes")
+                responder_confirmacao_monitor(aceitou)
+                await message.channel.send(f"certo! continuarei tentando" if aceitou else "⚠️ Cancelando monitoramento...")
+                return 
+
+        
         if comando in ("!camera off", "!camera desativar"):
             estado.CAMERA_ATIVA = False
             await message.channel.send("🔒 Comando `!camera` **desativado**.")
