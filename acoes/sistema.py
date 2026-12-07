@@ -971,5 +971,172 @@ def acao_limpar_self_discord(limite=15):
         print(f"[ERRO Limpar Self UI]: {e}")
         return -1
 
+_SEGREDOS = re.compile(
+    r"AIza[0-9A-Za-z_\-]{30,}"                      # chaves do Gemini
+    r"|[\w\-]{23,28}\.[\w\-]{6,7}\.[\w\-]{27,}"     # token de bot do Discord
+    r"|key=[^&\s\"']+",                              # ?key=... em URLs
+    re.IGNORECASE,
+)
 
+
+def acao_ler_log(linhas=120, filtro=""):
+    caminho = os.path.join(PASTA_ATUAL, "oswaldo.log")
+    limite_log = getattr(sys.stdout, "max_linhas", 50)    # mesmo número que o logger.py usa
+    try:
+        linhas = max(10, min(300, int(linhas)))
+    except (TypeError, ValueError):
+        linhas = 120
+
+    def _ler():
+        with open(caminho, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().splitlines()
+
+    try:
+        todas = _ler()
+        if not todas:                  # o logger regrava o arquivo a cada print; tenta de novo
+            time.sleep(0.3)
+            todas = _ler()
+    except FileNotFoundError:
+        return "⚠️ Ainda não existe arquivo de log."
+    except Exception as e:
+        return f"⚠️ Não consegui ler o log: `{e}`"
+
+    filtro = str(filtro or "").strip().lower()
+    if filtro:
+        todas = [l for l in todas if filtro in l.lower()]
+        if not todas:
+            return (f"Nenhuma linha do log contém `{filtro}` (o log guarda só as últimas "
+                    f"{limite_log} linhas, então algo mais antigo pode já ter sido apagado).")
+
+    trecho = todas[-linhas:]
+    texto = _SEGREDOS.sub("***", "\n".join(trecho))
+    if len(texto) > 6000:
+        texto = "(início cortado)\n" + texto[-6000:]
+
+    return (
+        f"Agora são {time.strftime('%H:%M:%S')}. "
+        f"O log guarda APENAS as últimas {limite_log} linhas: a mais antiga fica no topo e a MAIS RECENTE "
+        f"é a última linha. Eventos antigos já foram apagados. Cada linha começa com o horário (sem data).\n\n"
+        f"Linhas lidas ({len(trecho)}):\n{texto}\n\n"
+        "Resuma para o dono em poucas linhas: se houve erro ou aviso, qual foi, a que horas (compare com a hora "
+        "de agora) e a causa provável. Se não houver erro, diga que não há erro nas últimas linhas do log, "
+        "sem afirmar que nunca houve, porque erros mais antigos podem já ter saído do log."
+    )
+
+LIMITE_TEMP_CPU = 92          # °C: acima disso o Oswaldo oferece o modo economia
+REARME_TEMP = 85              # °C: só volta a perguntar depois que esfriar abaixo disso...
+REPERGUNTAR_APOS = 600        # ...ou se continuar quente por tanto tempo (segundos)
+INTERVALO_TEMP = 5            # segundos entre leituras
+TEMPO_RESPOSTA_TEMP = 45      # segundos esperando o s/n
+VOLTAR_DESEMPENHO_APOS = 600  # segundos no economia antes de perguntar se volta ao desempenho
+
+
+def _plano_energia_atual():
+    try:
+        r = subprocess.run(["powercfg", "/getactivescheme"], capture_output=True, creationflags=0x08000000)
+        return (r.stdout or b"").decode("cp850", errors="replace").lower()
+    except Exception:
+        return ""
+
+def _oferecer_desempenho():
+    import threading
+    import estado
+    from discord_bot import enviar_pv
+
+    plano = _plano_energia_atual()
+    if not ("economia" in plano or "power saver" in plano):
+        return                                   # você já mudou o plano por conta própria
+
+    temp = _obter_temp_cpu_afterburner()
+    txt_temp = f" A CPU está a {temp:.0f}°C agora." if temp is not None else ""
+    evento = threading.Event()
+
+    def _responder(aceitou):
+        evento.set()
+        if aceitou:
+            return acao_modo_energia("desempenho")
+        return "👍 Ok, continuo no modo economia."
+
+    token = estado.registrar_autorizacao(_responder)
+    try:
+        enviar_pv(
+            f"🔋 Faz {VOLTAR_DESEMPENHO_APOS // 60} min no modo economia.{txt_temp}\n"
+            f"Quer voltar para o **modo desempenho**? Responda **s** ou **n** "
+            f"(ou Numpad+ + PgUp / PgDn). Sem resposta em {TEMPO_RESPOSTA_TEMP}s, continuo no economia."
+        )
+        try:
+            from voz import tocar_bip
+            tocar_bip(700, 0.15)
+        except Exception:
+            pass
+        if not evento.wait(TEMPO_RESPOSTA_TEMP):
+            enviar_pv("⌛ Sem resposta, continuo no modo economia.")
+    finally:
+        estado.remover_autorizacao(token)
+
+def _oferecer_economia(temp):
+    import threading
+    import estado
+    from discord_bot import enviar_pv
+
+    evento = threading.Event()
+
+    def _responder(aceitou):
+        evento.set()
+        if aceitou:
+            resultado = acao_modo_energia("economia")
+            if not resultado.startswith("⚠️"):                                            # NOVO
+                temporizador = threading.Timer(VOLTAR_DESEMPENHO_APOS, _oferecer_desempenho)   # NOVO
+                temporizador.daemon = True                                                # NOVO
+                temporizador.start()                                                      # NOVO
+                resultado += f"\nEm {VOLTAR_DESEMPENHO_APOS // 60} min te pergunto se quer voltar ao desempenho."   # NOVO
+            return resultado
+        return "👍 Ok, mantendo o modo de energia como está."
+
+    token = estado.registrar_autorizacao(_responder)
+    try:
+        enviar_pv(
+            f"🌡️ **CPU a {temp:.0f}°C** (limite {LIMITE_TEMP_CPU}°C).\n"
+            f"Quer que eu coloque no **modo economia de energia**? Responda **s** ou **n** "
+            f"(ou Numpad+ + PgUp / PgDn). Sem resposta em {TEMPO_RESPOSTA_TEMP}s, mantenho como está."
+        )
+        try:
+            from voz import tocar_bip
+            tocar_bip(500, 0.15)
+        except Exception:
+            pass
+        if not evento.wait(TEMPO_RESPOSTA_TEMP):
+            enviar_pv("⌛ Sem resposta, mantive o modo de energia como estava.")
+    finally:
+        estado.remover_autorizacao(token)
+
+
+def loop_vigia_temperatura():
+    sem_sensor = False
+    armado = True
+    ultimo_aviso = 0.0
+    while True:
+        time.sleep(30 if sem_sensor else INTERVALO_TEMP)
+        try:
+            temp = _obter_temp_cpu_afterburner()
+            if temp is None:
+                if not sem_sensor:
+                    print("[Temperatura] sensor indisponível (o MSI Afterburner está aberto?); tento de novo a cada 30s")
+                sem_sensor = True
+                continue
+            if sem_sensor:
+                print("[Temperatura] sensor encontrado; vigiando.")
+                sem_sensor = False
+
+            if temp < REARME_TEMP:
+                armado = True
+            if temp >= LIMITE_TEMP_CPU and (armado or time.time() - ultimo_aviso > REPERGUNTAR_APOS):
+                armado = False
+                ultimo_aviso = time.time()
+                plano = _plano_energia_atual()
+                if "economia" in plano or "power saver" in plano:
+                    continue                       # já está no economia: não pergunta
+                _oferecer_economia(temp)
+        except Exception as e:
+            print(f"[ERRO Temperatura] {e}")
 

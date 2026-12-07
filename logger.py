@@ -44,5 +44,5 @@ class LogLimitado:
         pass
 
 
-sys.stdout = LogLimitado(os.path.join(PASTA_ATUAL, "oswaldo.log"), max_linhas=50)
+sys.stdout = LogLimitado(os.path.join(PASTA_ATUAL, "oswaldo.log"), max_linhas=150)
 sys.stderr = sys.stdout

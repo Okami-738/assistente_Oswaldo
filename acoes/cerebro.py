@@ -170,13 +170,30 @@ DECLARACOES_APENAS_DONO = [
     DECL_CONTROLAR_LUZ,
     {
         "name": "monitorar_tela",
-        "description": "Fica de olho na tela do PC em segundo plano, analisando capturas de tempos em tempos, e AVISA o usuário no Discord quando algo terminar (download, instalação, carregamento, renderização, upload etc). Use quando o usuário pedir para avisar/lembrar quando algo acabar ou terminar de carregar.",
+        "description": (
+            "Fica de olho na tela do PC em segundo plano, analisando capturas de tempos em tempos, "
+            "e AVISA o usuário no Discord. Tem dois modos: "
+            "'conclusao' (padrão) avisa quando algo terminar (download, instalação, carregamento, renderização, upload etc); "
+            "'mudanca' avisa quando um valor ou estado visível na tela mudar "
+            "(preço, fila, pessoas numa call, status online, número de notificações). "
+            "Use quando o usuário pedir para avisar quando algo acabar, terminar de carregar ou mudar."
+            "A vigia fica presa à janela que estiver em foco quando o pedido é feito e continua nela mesmo que o usuário troque de janela depois."
+        ),                                                                         # NOVO (texto maior)
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "objetivo": {
                     "type": "STRING",
-                    "description": "O que acompanhar, do jeito que aparece na tela (ex.: 'download do arquivo setup.exe no Chrome', 'instalação do Visual Studio', 'página do relatório carregando').",
+                    "description": "O que acompanhar, do jeito que aparece na tela (ex.: 'download do arquivo setup.exe no Chrome', 'preço do produto na aba da Kabum').",
+                },
+                "modo": {                                                          # NOVO
+                    "type": "STRING",
+                    "enum": ["conclusao", "mudanca"],
+                    "description": "'mudanca' se o usuário pedir para avisar quando algo MUDAR/ALTERAR/ficar diferente; 'conclusao' se for esperar algo TERMINAR. Padrão: conclusao.",
+                },
+                "continuar": {                                                     # NOVO
+                    "type": "BOOLEAN",
+                    "description": "Só para o modo 'mudanca': true para avisar a cada mudança em vez de parar na primeira. Padrão: false.",
                 },
                 "monitor": {
                     "type": "INTEGER",
@@ -184,7 +201,7 @@ DECLARACOES_APENAS_DONO = [
                 },
                 "intervalo_segundos": {
                     "type": "INTEGER",
-                    "description": "De quantos em quantos segundos olhar a tela (15 a 300). Padrão: 45.",
+                    "description": "De quantos em quantos segundos olhar a tela. Modo conclusao: 15 a 300 (padrão 45). Modo mudanca: 1 a 30 (padrão 3). Omita para usar o padrão.",
                 },
                 "limite_minutos": {
                     "type": "INTEGER",
@@ -271,6 +288,18 @@ DECLARACOES_APENAS_DONO = [
         "parameters": {
             "type": "OBJECT",
             "properties": {},
+        },
+    },
+        {
+        "name": "onde_clicar",
+        "description": "Olha a tela do PC e manda um print com caixas vermelhas numeradas mostrando ONDE clicar para fazer algo (ex.: 'onde ativo o modo escuro?'). Só marca, não clica. Use quando o dono perguntar onde fica um botão, opção ou configuração.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "pergunta": {"type": "STRING", "description": "O que o dono quer fazer ou encontrar na tela."},
+                "monitor": {"type": "INTEGER", "description": "Número do monitor (1 = principal). Padrão: 1."},
+            },
+            "required": ["pergunta"],
         },
     },
     {
@@ -370,6 +399,23 @@ DECLARACOES_APENAS_DONO = [
             "properties": {},
         },
     },
+        {
+        "name": "ler_log",
+        "description": "Lê o log recente do próprio Oswaldo (oswaldo.log) para verificar se houve erros ou avisos e explicar o que aconteceu. O log guarda apenas as últimas 50 linhas, com a mais recente no fim, então só mostra o que aconteceu há pouco. Use quando o dono pedir para ver o log, checar se deu erro, ver por que algo falhou ou o que aconteceu no Oswaldo.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "linhas": {
+                    "type": "INTEGER",
+                    "description": "Quantas linhas finais do log ler (10 a 300). Padrão: 120.",
+                },
+                "filtro": {
+                    "type": "STRING",
+                    "description": "Opcional. Só traz linhas que contenham este texto (ex.: 'monitor', 'gemini', 'erro'). Omita para ver tudo.",
+                },
+            },
+        },
+    },
     {
         "name": "alterar_modo_energia",
         "description": "Altera o plano de energia do Windows para economia de energia ou desempenho máximo.",
@@ -466,7 +512,7 @@ FERRAMENTAS_CONHECIDAS = [
     "criar_lembrete", "tirar_print", "enviar_area_transferencia", "traduzir_clipboard",
     "assistir_youtube", "abrir_link", "copiar_oswaldo", "alterar_modo_energia",
     "desligar_pc", "cancelar_desligamento", "reiniciar_oswaldo", "controlar_luz",
-    "olhar_tela", "monitorar_tela", "cancelar_monitoramento",
+    "olhar_tela", "monitorar_tela", "cancelar_monitoramento","onde_clicar","ler_log",
 ]
 
 
@@ -571,6 +617,14 @@ def _executar_ferramenta(nome_fn, args, user_id, nome_pessoa):
                 monitor = 1
             return acao_olhar_tela(pergunta=pergunta_tela, origem=origem, monitor=monitor)
 
+        if nome_fn == "onde_clicar":
+            from acoes.captura import acao_onde_clicar
+            try:
+                monitor = int(args.get("monitor", 1))
+            except (TypeError, ValueError):
+                monitor = 1
+            return acao_onde_clicar(str(args.get("pergunta", "")).strip(), monitor)
+        
         if nome_fn == "monitorar_tela":
             from acoes.monitor import acao_monitorar_tela
 
@@ -583,8 +637,10 @@ def _executar_ferramenta(nome_fn, args, user_id, nome_pessoa):
             return acao_monitorar_tela(
                 objetivo=str(args.get("objetivo", "")).strip(),
                 monitor=_int(args.get("monitor", 1), 1),
-                intervalo=_int(args.get("intervalo_segundos", 45), 45),
+                intervalo=_int(args.get("intervalo_segundos"), None), 
                 limite_min=_int(args.get("limite_minutos", 60), 60),
+                modo=str(args.get("modo", "conclusao")).strip().lower(),   # NOVO
+                continuar=bool(args.get("continuar", False)),               # NOVO
             )
 
         if nome_fn == "cancelar_monitoramento":
@@ -611,6 +667,10 @@ def _executar_ferramenta(nome_fn, args, user_id, nome_pessoa):
 
         if nome_fn == "status_pc":
             return acao_status_sistema()
+
+        if nome_fn == "ler_log":
+            from acoes.sistema import acao_ler_log
+            return acao_ler_log(args.get("linhas", 120), args.get("filtro", ""))
 
         if nome_fn == "criar_lembrete":
             conteudo = str(args.get("conteudo", "")).strip()
@@ -903,7 +963,8 @@ def _executar_ia_com_fallback(historico, texto, prompt_sistema, max_tokens=600, 
             elif status in (500, 502, 503, 504):
                 gemini_chaves.marcar_cooldown(idx, modelo, 15)
             if not silencioso:
-                print(f"[AVISO Gemini ({modelo}, chave {idx + 1})]: {e}")
+                detalhe = f" | {resp.text[:400]}" if (resp is not None and status == 400) else ""
+                print(f"[AVISO Gemini ({modelo}, chave {idx + 1})]: {e}{detalhe}")
 
     if resultado is None and usar_local and MODELO_CHAT_LOCAL:
         try:
@@ -1071,6 +1132,8 @@ _PALAVRAS_ACAO = [
     # web, informações e tradução
     r"previs[aã]o", r"pesquis\w*", r"procur[ae]\w*", r"traduz\w*",
     r"status", r"programas",
+
+    r"cliq\w*", r"clic\w*", r"log\b"
 ]
 
 _PEDIDO_DE_ACAO = re.compile(r"\b(?:" + "|".join(_PALAVRAS_ACAO) + r")", re.IGNORECASE)
@@ -1272,7 +1335,7 @@ def responder_ia(texto, sessao="principal", user_id=MEU_USUARIO_ID, nome_pessoa=
         resposta_texto = None
         passo = 0
 
-        FERRAMENTAS_LEITURA = {"status_pc", "listar_programas_abertos"}
+        FERRAMENTAS_LEITURA = {"status_pc", "listar_programas_abertos", "ler_log"}
 
         while True:
             if resultado["tipo"] != "tools":

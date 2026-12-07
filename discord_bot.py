@@ -487,12 +487,13 @@ def iniciar_bot_discord():
         if not eh_dono:
             return
 
-        #verificação para aceitar ou negar a confirmação do monitor, caso haja algum aguardando
-        if message.guild is None and comando in ("s", "sim", "y", "yes", "n", "não", "nao", "no") and tem_monitor_aguardando() and not (estado.CAMERA_LOCK and estado.CAMERA_LOCK.locked()):
-                aceitou = comando in ("s", "sim", "y", "yes")
-                responder_confirmacao_monitor(aceitou)
-                await message.channel.send(f"certo! continuarei tentando" if aceitou else "⚠️ Cancelando monitoramento...")
-                return 
+        # s/n de qualquer autorização pendente (monitor, temperatura...); a da câmera tem fluxo próprio
+        if message.guild is None and comando in ("s", "sim", "y", "yes", "n", "não", "nao", "no") and estado.tem_autorizacao_pendente() and not (estado.CAMERA_LOCK and estado.CAMERA_LOCK.locked()):
+            aceitou = comando in ("s", "sim", "y", "yes")
+            houve, texto = await asyncio.to_thread(estado.responder_autorizacao, aceitou)
+            if houve and texto:
+                await message.channel.send(texto)
+            return
 
         
         if comando in ("!camera off", "!camera desativar"):

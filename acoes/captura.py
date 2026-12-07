@@ -166,9 +166,28 @@ async def solicitar_foto_autorizada(user_id, canal, nome_exibicao, username):
                 and m.content.strip().lower() in ("s", "n")
             )
 
+        # além do s/n no chat, aceita o atalho de teclado (Numpad+ + PgUp / PgDn)
+        loop = asyncio.get_running_loop()
+        fut_atalho = loop.create_future()
+
+        def _por_atalho(aceitou):
+            loop.call_soon_threadsafe(
+                lambda: None if fut_atalho.done() else fut_atalho.set_result("s" if aceitou else "n")
+            )
+
+        token_atalho = estado.registrar_autorizacao(_por_atalho)
+        tarefa_msg = asyncio.ensure_future(
+            estado.BOT_CLIENT.wait_for("message", check=check_resposta, timeout=60.0)
+        )
+
         try:
-            resposta = await estado.BOT_CLIENT.wait_for("message", check=check_resposta, timeout=60.0)
-            decisao = resposta.content.strip().lower()
+            await asyncio.wait({tarefa_msg, fut_atalho}, timeout=62.0, return_when=asyncio.FIRST_COMPLETED)
+            if fut_atalho.done():
+                decisao = fut_atalho.result()
+            elif tarefa_msg.done():
+                decisao = tarefa_msg.result().content.strip().lower()   # levanta TimeoutError se expirou
+            else:
+                raise asyncio.TimeoutError()
             origem = obter_origem_canal(canal)
 
             if decisao == "s":
@@ -195,6 +214,9 @@ async def solicitar_foto_autorizada(user_id, canal, nome_exibicao, username):
             await asyncio.to_thread(
                 registrar_resposta_contato, user_id, obter_origem_canal(canal), msg_timeout,
             )
+        finally:
+            estado.remover_autorizacao(token_atalho)
+            tarefa_msg.cancel()
 
 
 async def solicitar_foto_autorizada_dm(user_id):
@@ -531,3 +553,233 @@ def acao_olhar_tela(pergunta="O que está na tela?", origem="tela", monitor=1):
         return texto if len(texto) <= 1900 else texto[:1900].rstrip() + "…"
     except Exception as e:
         return f"⚠️ Erro ao capturar/analisar a tela: `{e}`"
+
+def _extrair_json(texto):
+    import json, re
+    m = re.search(r"\{.*\}", texto or "", re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except ValueError:
+        return None
+
+
+async def _enviar_imagem_pv(dados, nome, texto):
+    import discord
+    usuario = await estado.BOT_CLIENT.fetch_user(MEU_USUARIO_ID)
+    await usuario.send(content=texto, file=discord.File(fp=io.BytesIO(dados), filename=nome))
+
+def _capturar_janela_ativa():
+    """Devolve (png, titulo) da janela em foco. Levanta RuntimeError se não der."""
+    import ctypes
+    from ctypes import wintypes
+    import mss
+    import mss.tools
+
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd or user32.IsIconic(hwnd):
+        raise RuntimeError("nenhuma janela em foco")
+
+    rect = wintypes.RECT()
+    # 9 = DWMWA_EXTENDED_FRAME_BOUNDS: retângulo visível, sem a sombra invisível do Win10/11
+    if ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) != 0:
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(hwnd, buf, 256)
+
+    with mss.mss() as sct:
+        v = sct.monitors[0]   # área virtual que junta todos os monitores
+        left, top = max(rect.left, v["left"]), max(rect.top, v["top"])
+        right = min(rect.right, v["left"] + v["width"])
+        bottom = min(rect.bottom, v["top"] + v["height"])
+        if right - left < 50 or bottom - top < 50:
+            raise RuntimeError("janela em foco pequena demais")
+        captura = sct.grab({"left": left, "top": top, "width": right - left, "height": bottom - top})
+        return mss.tools.to_png(captura.rgb, captura.size), buf.value
+
+def acao_onde_clicar(pergunta, monitor=1):
+    from PIL import Image, ImageDraw, ImageFont
+    from acoes.cerebro import descrever_imagem_gemini
+
+    if not estado.BOT_LOOP:
+        return "⚠️ Bot do Discord ainda não está conectado para enviar o print."
+
+    # NOVO: tenta a janela em foco; se falhar, cai para o monitor
+    try:
+        png, titulo = _capturar_janela_ativa()
+    except Exception as e:
+        print(f"[Onde clicar] janela em foco falhou ({e}); usando o monitor {monitor}")
+        try:
+            png = acao_capturar_telas(int(monitor))[0][1]
+        except ValueError as e2:
+            return f"⚠️ {e2}"
+        titulo = ""
+
+    img = Image.open(io.BytesIO(png)).convert("RGB")
+    contexto_janela = f"Janela em foco: {titulo}\n" if titulo else ""      # NOVO
+    prompt = (
+        f"{contexto_janela}Pedido do usuário: {pergunta}\n\n"
+        "Olhe a captura e diga onde ele deve clicar. Responda SOMENTE com JSON, sem markdown:\n"
+        '{"instrucao": "passo curto em português", '
+        '"alvos": [{"rotulo": "nome do elemento", "box_2d": [ymin, xmin, ymax, xmax]}]}\n'
+        "Coordenadas normalizadas de 0 a 1000. No máximo 3 alvos, na ordem dos cliques. "
+        "Se o elemento não estiver visível, deixe alvos vazio e explique em instrucao o que abrir ou rolar antes."
+    )
+    sistema = (
+        "Você localiza elementos de interface em capturas de tela de um PC Windows. "
+        "A caixa deve envolver só o elemento (botão, campo, menu). Nunca invente o que não está visível."
+    )
+    texto, modelo = descrever_imagem_gemini(
+        _para_jpeg(img, largura_max=1600), prompt, max_tokens=1500,
+        prompt_sistema=sistema, modelos=["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
+    )
+    if not texto:
+        return "⚠️ Não consegui analisar agora (Gemini indisponível)."
+
+    dados = _extrair_json(texto) or {}
+    instrucao = str(dados.get("instrucao") or "").strip() or "Veja a marcação no print."
+
+    W, H = img.size
+    draw = ImageDraw.Draw(img)
+    try:
+        fonte = ImageFont.truetype("arialbd.ttf", max(20, H // 40))
+    except Exception:
+        fonte = ImageFont.load_default()
+    esp = max(3, H // 250)
+    marcados = []
+    for i, a in enumerate((dados.get("alvos") or [])[:3], start=1):
+        try:
+            y0, x0, y1, x1 = [max(0.0, min(1000.0, float(v))) for v in a["box_2d"]]
+        except (KeyError, TypeError, ValueError):
+            continue
+        x0, x1, y0, y1 = x0 * W / 1000, x1 * W / 1000, y0 * H / 1000, y1 * H / 1000
+        if x1 - x0 < 4 or y1 - y0 < 4:
+            continue
+        draw.rectangle([x0, y0, x1, y1], outline=(255, 40, 40), width=esp)
+        tb = draw.textbbox((0, 0), str(i), font=fonte)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        bx, by = x0, max(0, y0 - th - 14)
+        draw.rectangle([bx, by, bx + tw + 14, by + th + 14], fill=(255, 40, 40))
+        draw.text((bx + 7, by + 4), str(i), fill="white", font=fonte)
+        marcados.append(f"{i}. {a.get('rotulo', '?')}")
+
+    print(f"[Onde clicar] {modelo} | janela='{titulo}' | {len(marcados)} alvo(s)")
+    if not marcados:
+        return f"🤔 {instrucao}\n(não consegui marcar nada na tela)"
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    try:
+        asyncio.run_coroutine_threadsafe(
+            _enviar_imagem_pv(buf.getvalue(), "onde_clicar.jpg", f"🎯 **{instrucao}**"),
+            estado.BOT_LOOP,
+        ).result(timeout=20)
+    except Exception as e:
+        return f"⚠️ Marquei, mas não consegui enviar o print: `{e}`"
+    return f"🎯 {instrucao} (print marcado enviado no seu PV: {', '.join(marcados)})"
+
+def _janela_em_foco():
+    """(hwnd, titulo) da janela que está em foco agora."""
+    import ctypes
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        raise RuntimeError("nenhuma janela em foco")
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(hwnd, buf, 256)
+    return hwnd, buf.value
+
+
+def janela_existe(hwnd):
+    import ctypes
+    return bool(ctypes.windll.user32.IsWindow(hwnd))
+
+
+def capturar_janela_hwnd(hwnd):
+    """PNG de uma janela específica, mesmo com outra na frente dela.
+    Devolve None se estiver minimizada. Levanta RuntimeError se não conseguir."""
+    import ctypes
+    from ctypes import wintypes
+    from PIL import Image
+
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()   # coordenadas reais em telas com escala
+    except Exception:
+        pass
+
+    user32 = ctypes.WinDLL("user32")
+    gdi32 = ctypes.WinDLL("gdi32")
+    dwmapi = ctypes.WinDLL("dwmapi")
+
+    if user32.IsIconic(hwnd):
+        return None
+
+    rect = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    w, h = rect.right - rect.left, rect.bottom - rect.top
+    if w < 50 or h < 50:
+        raise RuntimeError("janela pequena demais")
+
+    user32.GetWindowDC.argtypes = [wintypes.HWND]
+    user32.GetWindowDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+                                ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                    ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                    ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                    ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+                    ("biClrImportant", wintypes.DWORD)]
+
+    bi = BITMAPINFOHEADER()
+    bi.biSize = ctypes.sizeof(bi)
+    bi.biWidth, bi.biHeight = w, -h          # altura negativa = imagem de cima para baixo
+    bi.biPlanes, bi.biBitCount, bi.biCompression = 1, 32, 0
+
+    hdc_janela = user32.GetWindowDC(hwnd)
+    hdc_mem = gdi32.CreateCompatibleDC(hdc_janela)
+    bmp = gdi32.CreateCompatibleBitmap(hdc_janela, w, h)
+    antigo = gdi32.SelectObject(hdc_mem, bmp)
+    buf = ctypes.create_string_buffer(w * h * 4)
+    try:
+        if not user32.PrintWindow(hwnd, hdc_mem, 2):      # 2 = PW_RENDERFULLCONTENT
+            raise RuntimeError("PrintWindow falhou")
+        gdi32.GetDIBits(hdc_mem, bmp, 0, h, buf, ctypes.byref(bi), 0)
+    finally:
+        gdi32.SelectObject(hdc_mem, antigo)
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(hwnd, hdc_janela)
+
+    img = Image.frombuffer("RGBA", (w, h), buf, "raw", "BGRA", 0, 1).convert("RGB")
+
+    # tira a borda invisível que o Win10/11 coloca em volta da janela
+    frame = wintypes.RECT()
+    if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(frame), ctypes.sizeof(frame)) == 0:
+        l, t = frame.left - rect.left, frame.top - rect.top
+        r, b = l + (frame.right - frame.left), t + (frame.bottom - frame.top)
+        if 0 <= l < r <= w and 0 <= t < b <= h:
+            img = img.crop((l, t, r, b))
+
+    if img.getextrema() == ((0, 0), (0, 0), (0, 0)):      # veio tudo preto
+        if user32.GetForegroundWindow() == hwnd:
+            return _capturar_janela_ativa()[0]            # está na frente: pega direto da tela
+        raise RuntimeError("captura veio preta (janela com aceleração de GPU ou proteção)")
+
+    saida = io.BytesIO()
+    img.save(saida, format="PNG")
+    return saida.getvalue()
