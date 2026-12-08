@@ -166,7 +166,7 @@ async def solicitar_foto_autorizada(user_id, canal, nome_exibicao, username):
                 and m.content.strip().lower() in ("s", "n")
             )
 
-        # além do s/n no chat, aceita o atalho de teclado (Numpad+ + PgUp / PgDn)
+        # além do s/n no chat, aceita o atalho de teclado (Ctrl+PgUp / Ctrl+PgDn)
         loop = asyncio.get_running_loop()
         fut_atalho = loop.create_future()
 
@@ -783,3 +783,29 @@ def capturar_janela_hwnd(hwnd):
     saida = io.BytesIO()
     img.save(saida, format="PNG")
     return saida.getvalue()
+
+
+def geometria_telas():
+    """Telas na MESMA numeração de acao_capturar_telas (tela 1 = primeira da lista), cada uma
+    {"left", "top", "width", "height"} em pixels do desktop."""
+    import mss
+    with mss.mss() as sct:
+        telas = [dict(m) for m in (sct.monitors[1:] if len(sct.monitors) > 1 else sct.monitors)]
+    if len(telas) >= 2:
+        telas[0], telas[1] = telas[1], telas[0]          # mesma inversão de acao_capturar_telas
+    return telas
+
+
+def acao_capturar_tela_geo(tela=1):
+    """Como acao_capturar_telas para uma tela só, mas devolve também a posição dela no desktop:
+    (png_bytes, {"left", "top", "width", "height"})."""
+    import mss
+    import mss.tools
+
+    telas = geometria_telas()
+    if tela < 1 or tela > len(telas):
+        raise ValueError(f"Tela {tela} não existe (disponíveis: 1 a {len(telas)}).")
+    mon = telas[tela - 1]
+    with mss.mss() as sct:
+        captura = sct.grab(mon)
+        return mss.tools.to_png(captura.rgb, captura.size), dict(mon)

@@ -1062,7 +1062,7 @@ def _oferecer_desempenho():
         enviar_pv(
             f"🔋 Faz {VOLTAR_DESEMPENHO_APOS // 60} min no modo economia.{txt_temp}\n"
             f"Quer voltar para o **modo desempenho**? Responda **s** ou **n** "
-            f"(ou Numpad+ + PgUp / PgDn). Sem resposta em {TEMPO_RESPOSTA_TEMP}s, continuo no economia."
+            f"(ou Ctrl+PgUp / Ctrl+PgDn). Sem resposta em {TEMPO_RESPOSTA_TEMP}s, continuo no economia."
         )
         try:
             from voz import tocar_bip
@@ -1098,7 +1098,7 @@ def _oferecer_economia(temp):
         enviar_pv(
             f"🌡️ **CPU a {temp:.0f}°C** (limite {LIMITE_TEMP_CPU}°C).\n"
             f"Quer que eu coloque no **modo economia de energia**? Responda **s** ou **n** "
-            f"(ou Numpad+ + PgUp / PgDn). Sem resposta em {TEMPO_RESPOSTA_TEMP}s, mantenho como está."
+            f"(ou Ctrl+PgUp / Ctrl+PgDn). Sem resposta em {TEMPO_RESPOSTA_TEMP}s, mantenho como está."
         )
         try:
             from voz import tocar_bip
@@ -1140,3 +1140,333 @@ def loop_vigia_temperatura():
         except Exception as e:
             print(f"[ERRO Temperatura] {e}")
 
+
+# ===================== Mãos: mouse e teclado (usadas pelo agente de objetivos) =====================
+_INPUT_MOUSE, _INPUT_KEYBOARD = 0, 1
+_BOTOES_MOUSE = {"esquerdo": (0x0002, 0x0004), "direito": (0x0008, 0x0010)}   # (apertar, soltar)
+_MOUSEEVENTF_WHEEL = 0x0800
+_KEYEVENTF_EXTENDEDKEY, _KEYEVENTF_KEYUP, _KEYEVENTF_UNICODE = 0x0001, 0x0002, 0x0004
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+
+_TECLAS = {
+    "enter": 0x0D, "esc": 0x1B, "escape": 0x1B, "tab": 0x09, "space": 0x20, "backspace": 0x08,
+    "delete": 0x2E, "del": 0x2E, "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
+    "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+    "ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "windows": 0x5B,
+}
+_TECLAS_ESTENDIDAS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E, 0x5B}
+
+
+def _enviar_input(*entradas):
+    arr = (_INPUT * len(entradas))(*entradas)
+    ctypes.windll.user32.SendInput(len(entradas), arr, ctypes.sizeof(_INPUT))
+
+
+def _mouse_input(flags, dados=0):
+    e = _INPUT()
+    e.type = _INPUT_MOUSE
+    e.u.mi = _MOUSEINPUT(0, 0, dados & 0xFFFFFFFF, flags, 0, 0)
+    return e
+
+
+def _tecla_input(vk=0, subir=False, unicode_=None):
+    e = _INPUT()
+    e.type = _INPUT_KEYBOARD
+    if unicode_ is not None:
+        flags = _KEYEVENTF_UNICODE | (_KEYEVENTF_KEYUP if subir else 0)
+        e.u.ki = _KEYBDINPUT(0, unicode_, flags, 0, 0)
+    else:
+        flags = (_KEYEVENTF_EXTENDEDKEY if vk in _TECLAS_ESTENDIDAS else 0) | (_KEYEVENTF_KEYUP if subir else 0)
+        e.u.ki = _KEYBDINPUT(vk, 0, flags, 0, 0)
+    return e
+
+
+def _vk_de(nome):
+    n = str(nome).strip().lower()
+    if n in _TECLAS:
+        return _TECLAS[n]
+    if len(n) == 1 and n.isalnum():
+        return ord(n.upper())
+    if re.fullmatch(r"f(?:[1-9]|1[0-2])", n):
+        return 0x70 + int(n[1:]) - 1
+    return None
+
+
+def posicao_mouse():
+    pt = wintypes.POINT()
+    ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+    return pt.x, pt.y
+
+
+def mouse_mover(x, y):
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()   # coordenadas em pixels reais, iguais às da captura
+    except Exception:
+        pass
+    ctypes.windll.user32.SetCursorPos(int(x), int(y))
+    time.sleep(0.05)
+
+
+def mouse_clicar(x, y, botao="esquerdo", duplo=False):
+    apertar, soltar = _BOTOES_MOUSE.get(botao, _BOTOES_MOUSE["esquerdo"])
+    mouse_mover(x, y)
+    for _ in range(2 if duplo else 1):
+        _enviar_input(_mouse_input(apertar))
+        time.sleep(0.04)
+        _enviar_input(_mouse_input(soltar))
+        time.sleep(0.08)
+
+
+def mouse_rolar(x, y, entalhes):
+    """entalhes > 0 rola para cima, < 0 para baixo."""
+    mouse_mover(x, y)
+    _enviar_input(_mouse_input(_MOUSEEVENTF_WHEEL, int(entalhes * 120)))
+
+
+def teclado_combinacao(combo):
+    """'enter', 'ctrl+l', 'alt+tab'... Devolve False se alguma tecla não for reconhecida."""
+    vks = [_vk_de(p) for p in re.split(r"\s*\+\s*", str(combo).strip()) if p]
+    if not vks or any(v is None for v in vks):
+        return False
+    for vk in vks:
+        _enviar_input(_tecla_input(vk))
+        time.sleep(0.03)
+    for vk in reversed(vks):
+        _enviar_input(_tecla_input(vk, subir=True))
+        time.sleep(0.03)
+    return True
+
+
+def teclado_digitar(texto):
+    for ch in str(texto):
+        if ch == "\n":
+            teclado_combinacao("enter")
+            continue
+        dados = ch.encode("utf-16-le")
+        for i in range(0, len(dados), 2):
+            unidade = int.from_bytes(dados[i:i + 2], "little")
+            _enviar_input(_tecla_input(unicode_=unidade), _tecla_input(subir=True, unicode_=unidade))
+        time.sleep(0.02)
+
+
+# ===================== Janelas: listar, focar, mover entre monitores =====================
+_SW_MINIMIZE, _SW_MAXIMIZE, _SW_RESTORE = 6, 3, 9
+_SWP_NOZORDER, _SWP_NOACTIVATE = 0x0004, 0x0010
+_CLASSES_IGNORADAS = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "Windows.UI.Core.CoreWindow"}
+
+
+def _sem_acento(texto):
+    import unicodedata
+    s = unicodedata.normalize("NFD", str(texto).lower())
+    return "".join(c for c in s if not unicodedata.combining(c))
+
+
+def _nome_exe(pid):
+    k32 = ctypes.WinDLL("kernel32")
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k32.OpenProcess(0x1000, False, pid)          # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(520)
+        tam = wintypes.DWORD(520)
+        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(tam)):
+            return os.path.basename(buf.value).lower()
+        return ""
+    finally:
+        k32.CloseHandle(h)
+
+
+def _tela_do_ponto(telas, x, y):
+    """Número da tela (mesma numeração das capturas) que contém o ponto, ou None."""
+    for i, t in enumerate(telas, start=1):
+        if t["left"] <= x < t["left"] + t["width"] and t["top"] <= y < t["top"] + t["height"]:
+            return i
+    return None
+
+
+def listar_janelas():
+    """Janelas de topo visíveis e com título, da mais à frente para a mais ao fundo.
+    Cada item: {"hwnd", "titulo", "exe", "tela" (None se minimizada), "estado" (normal|minimizada|maximizada), "foco"}."""
+    from acoes.captura import geometria_telas
+    user32 = ctypes.WinDLL("user32")
+    dwm = ctypes.WinDLL("dwmapi")
+    telas = geometria_telas()
+    foco = user32.GetForegroundWindow()
+    achadas = []
+
+    def _cb(hwnd, _):
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            cloaked = wintypes.DWORD(0)
+            dwm.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))   # 14 = DWMWA_CLOAKED
+            if cloaked.value:
+                return True
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n == 0:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            titulo = buf.value.strip()
+            cls = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls, 256)
+            if not titulo or cls.value in _CLASSES_IGNORADAS:
+                return True
+            ex = user32.GetWindowLongW(hwnd, -20)                   # GWL_EXSTYLE
+            if (ex & 0x80) and not (ex & 0x40000):                  # janela auxiliar (TOOLWINDOW sem APPWINDOW)
+                return True
+            minimizada = bool(user32.IsIconic(hwnd))
+            rect = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            tela = None if minimizada else _tela_do_ponto(telas, (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            achadas.append({
+                "hwnd": hwnd, "titulo": titulo, "exe": _nome_exe(pid.value), "tela": tela,
+                "estado": "minimizada" if minimizada else ("maximizada" if user32.IsZoomed(hwnd) else "normal"),
+                "foco": hwnd == foco,
+            })
+        except Exception:
+            pass
+        return True
+
+    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(_cb)
+    user32.EnumWindows(proc, 0)
+    return achadas
+
+
+def descrever_janelas(limite=12):
+    linhas = []
+    for j in listar_janelas()[:limite]:
+        onde = f"tela {j['tela']}" if j["tela"] else "sem tela"
+        extra = "" if j["estado"] == "normal" else f", {j['estado']}"
+        marca = "  ← EM FOCO" if j["foco"] else ""
+        linhas.append(f"- «{j['titulo'][:70]}» ({j['exe'] or '?'}, {onde}{extra}){marca}")
+    return "\n".join(linhas) or "(nenhuma janela encontrada)"
+
+
+def titulo_janela_foco():
+    user32 = ctypes.WinDLL("user32")
+    hwnd = user32.GetForegroundWindow()
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(hwnd, buf, 256)
+    return buf.value
+
+
+def achar_janelas(consulta):
+    """Janelas cujo título ou nome do programa contém TODAS as palavras da consulta (sem acento, sem maiúsculas).
+    As minimizadas ficam por último; entre as demais vale a ordem de frente para o fundo."""
+    palavras = _sem_acento(consulta).split()
+    if not palavras:
+        return []
+    achadas = [j for j in listar_janelas() if all(p in _sem_acento(f"{j['titulo']} {j['exe']}") for p in palavras)]
+    achadas.sort(key=lambda j: j["estado"] == "minimizada")
+    return achadas
+
+
+def focar_janela(hwnd):
+    """Traz a janela para a frente (restaura se estiver minimizada). Devolve True se ela ficou em foco."""
+    user32 = ctypes.WinDLL("user32")
+    k32 = ctypes.WinDLL("kernel32")
+    if not user32.IsWindow(hwnd):
+        return False
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, _SW_RESTORE)
+    # o Windows só deixa trazer para a frente quem "tem a entrada": liga a nossa fila de entrada à da janela em foco
+    atual = user32.GetForegroundWindow()
+    tid_atual = user32.GetWindowThreadProcessId(atual, None) if atual else 0
+    tid_eu = k32.GetCurrentThreadId()
+    ligou = bool(tid_atual and tid_atual != tid_eu and user32.AttachThreadInput(tid_eu, tid_atual, True))
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if ligou:
+            user32.AttachThreadInput(tid_eu, tid_atual, False)
+    time.sleep(0.15)
+    if user32.GetForegroundWindow() != hwnd:
+        user32.SwitchToThisWindow(hwnd, True)           # plano B (não documentado, mas costuma funcionar)
+        time.sleep(0.15)
+    return user32.GetForegroundWindow() == hwnd
+
+
+def _posicao_na_tela(w, h, destino):
+    """Tamanho (limitado a 90% da tela) e posição centralizada dentro da tela de destino."""
+    w, h = min(w, int(destino["width"] * 0.9)), min(h, int(destino["height"] * 0.9))
+    return destino["left"] + (destino["width"] - w) // 2, destino["top"] + (destino["height"] - h) // 2, w, h
+
+
+def mover_janela_para_tela(hwnd, tela):
+    from acoes.captura import geometria_telas
+    telas = geometria_telas()
+    tela = int(tela)
+    if tela < 1 or tela > len(telas):
+        raise ValueError(f"a tela {tela} não existe (há {len(telas)})")
+    user32 = ctypes.WinDLL("user32")
+    maximizada = bool(user32.IsZoomed(hwnd))
+    if user32.IsIconic(hwnd) or maximizada:
+        user32.ShowWindow(hwnd, _SW_RESTORE)            # só dá para mover a janela "solta"
+    rect = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    x, y, w, h = _posicao_na_tela(rect.right - rect.left, rect.bottom - rect.top, telas[tela - 1])
+    user32.SetWindowPos(hwnd, 0, x, y, w, h, _SWP_NOZORDER | _SWP_NOACTIVATE)
+    if maximizada:
+        user32.ShowWindow(hwnd, _SW_MAXIMIZE)
+
+
+def acao_janela(consulta, acao, tela=None):
+    """Controla uma janela pelo nome (trecho do título ou do programa).
+    acao: focar | mover (exige tela) | maximizar | minimizar | restaurar.
+    Devolve (ok, texto, tela_onde_a_janela_ficou_ou_None)."""
+    achadas = achar_janelas(consulta)
+    if not achadas:
+        return False, f"nenhuma janela encontrada para «{consulta}»", None
+    j = achadas[0]
+    hwnd = j["hwnd"]
+    user32 = ctypes.WinDLL("user32")
+    if acao == "mover":
+        if tela in (None, ""):
+            raise ValueError("faltou o número da tela de destino")
+        mover_janela_para_tela(hwnd, tela)
+        ok = focar_janela(hwnd)
+    elif acao == "maximizar":
+        user32.ShowWindow(hwnd, _SW_MAXIMIZE)
+        ok = focar_janela(hwnd)
+    elif acao == "minimizar":
+        user32.ShowWindow(hwnd, _SW_MINIMIZE)
+        ok = True
+    elif acao == "restaurar":
+        user32.ShowWindow(hwnd, _SW_RESTORE)
+        ok = focar_janela(hwnd)
+    else:
+        ok = focar_janela(hwnd)
+
+    time.sleep(0.3)
+    agora = next((x for x in listar_janelas() if x["hwnd"] == hwnd), None)
+    tela_final = agora["tela"] if agora else None
+    onde = f"tela {tela_final}" if tela_final else "sem tela"
+    if acao == "minimizar":
+        return True, f"«{j['titulo'][:50]}» minimizada", None
+    texto = f"{acao} «{j['titulo'][:50]}» → {onde}, " + ("em foco" if ok else "NÃO ficou em foco (pode ser uma janela de administrador)")
+    return ok, texto, tela_final

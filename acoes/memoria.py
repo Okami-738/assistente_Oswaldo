@@ -45,7 +45,7 @@ MAX_FATOS = {"pessoa": 40, CHAVE_OSWALDO: 30, CHAVE_GERAL: 40}
 # Pessoas ISOLADAS (privacidade): a memória delas só aparece nas conversas com elas mesmas e com o dono,
 # e elas só enxergam a própria memória. Use o nome do contato (como no contatos.json).
 # Também vale pôr "privado": true dentro do arquivo da pessoa, sem mexer aqui.
-PESSOAS_PRIVADAS = ["kamilly"]
+PESSOAS_PRIVADAS = ["kamilly", "akane"]
 LIMITE_PROMPT_GERAL = 20   # quantas notas gerais (as mais recentes) entram no prompt de conversa
 
 TIPOS = ["perfil", "gosto", "relacao", "piada", "evento", "noticia", "info"]

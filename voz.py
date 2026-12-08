@@ -170,6 +170,19 @@ def processar_comando_voz(texto, ia_por_padrao=False):
             ).start()
             return
 
+        # Objetivo (iniciar / parar) sem precisar dizer "Oswaldo": vai direto para o atalho do cérebro
+        inicia_obj = re.match(r'^(?:(?:novo|seu|meu)\s+)?objetivo\b', comando_limpo)
+        para_obj = re.match(r'^(?:para|pare|parar|cancela\w*|aborta\w*|interrompe\w*)\s+(?:o\s+|a\s+|esse\s+|essa\s+|este\s+|esta\s+)?(?:objetivo|tarefa)\b', comando_limpo)
+        if inicia_obj or para_obj:
+            if estado.IA_ATIVA or para_obj:     # cancelar funciona mesmo com a IA desativada
+                threading.Thread(
+                    target=lambda: enviar_pv(responder_ia(texto, sessao="voz")),
+                    daemon=True
+                ).start()
+            else:
+                tocar_bip(300, 0.25)
+            return
+
         # ==========================================================
         # PRIORIDADE MÁXIMA: Mencionou "Oswaldo" -> Vai direto pra IA
         # ==========================================================

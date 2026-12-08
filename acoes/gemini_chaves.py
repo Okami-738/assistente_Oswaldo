@@ -12,6 +12,7 @@ COOLDOWN_PADRAO = 60         # segundos, para limite por minuto
 
 _lock = threading.Lock()
 _cooldown = {}               # (idx, modelo) -> instante em que volta a valer
+_cooldown_modelo = {}        # modelo -> instante em que volta a valer (503/timeout valem para todas as chaves)
 
 
 def _dia_pacifico():
@@ -61,6 +62,8 @@ def combinacoes(chaves, modelos):
     with _lock:
         dados = _carregar()
         for modelo in modelos:
+            if _cooldown_modelo.get(modelo, 0) > agora:
+                continue
             for idx, chave in enumerate(chaves):
                 if dados["uso"].get(_k(idx, modelo), 0) >= LIMITE_DIARIO:
                     continue
@@ -88,3 +91,9 @@ def marcar_esgotado(idx, modelo):
 def marcar_cooldown(idx, modelo, segundos=COOLDOWN_PADRAO):
     with _lock:
         _cooldown[(idx, modelo)] = time.time() + segundos
+
+
+def marcar_cooldown_modelo(modelo, segundos=30):
+    """503/timeout é o modelo sobrecarregado, não a chave: pula o modelo inteiro por um tempo."""
+    with _lock:
+        _cooldown_modelo[modelo] = time.time() + segundos

@@ -835,7 +835,7 @@ def _montar_prompt_sistema(user_id, nome_pessoa):
     return "\n\n".join(blocos)
 
 
-def _chamar_gemini(modelo, historico, texto, prompt_sistema=PROMPT_SISTEMA, max_tokens=4096, tools=None, forcar_ferramenta=False, chave_api=None, idx_chave=None, imagem_jpeg=None):
+def _chamar_gemini(modelo, historico, texto, prompt_sistema=PROMPT_SISTEMA, max_tokens=4096, tools=None, forcar_ferramenta=False, chave_api=None, idx_chave=None, imagem_jpeg=None, timeout=20, thinking=None, json_resposta=False):
     conteudos = [
         {
             "role": "model" if msg["role"] == "assistant" else "user",
@@ -866,6 +866,11 @@ def _chamar_gemini(modelo, historico, texto, prompt_sistema=PROMPT_SISTEMA, max_
         },
     }
 
+    if json_resposta:
+        payload["generationConfig"]["responseMimeType"] = "application/json"
+    if thinking:
+        payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": thinking}
+
     if tools:
         payload["tools"] = tools
         payload["toolConfig"] = {
@@ -874,13 +879,21 @@ def _chamar_gemini(modelo, historico, texto, prompt_sistema=PROMPT_SISTEMA, max_
             }
         }
 
-    resp = requests.post(url, headers=headers, json=payload, timeout=20)
+    resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+    if resp.status_code == 400 and thinking:
+        # o modelo não aceitou thinkingLevel: tenta de novo sem ele
+        payload["generationConfig"].pop("thinkingConfig", None)
+        resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
     resp.raise_for_status()
     if idx_chave is not None:
         gemini_chaves.registrar_uso(idx_chave, modelo)
     dados = resp.json()
 
-    partes = dados["candidates"][0]["content"]["parts"]
+    cand = (dados.get("candidates") or [{}])[0]
+    partes = (cand.get("content") or {}).get("parts")
+    if not partes:
+        raise ValueError(f"Gemini sem conteúdo (finishReason={cand.get('finishReason')}, "
+                         f"blockReason={(dados.get('promptFeedback') or {}).get('blockReason')})")
 
     chamadas = []
     for p in partes:
@@ -978,9 +991,13 @@ def _executar_ia_com_fallback(historico, texto, prompt_sistema, max_tokens=600, 
 
     return resultado, modelo_usado
 
-def descrever_imagem_gemini(imagem_jpeg, prompt, max_tokens=2048, prompt_sistema=None, modelos=None):
+def descrever_imagem_gemini(imagem_jpeg, prompt, max_tokens=2048, prompt_sistema=None, modelos=None,
+                            timeout=35, thinking=None, json_resposta=False):
     """Tenta o rodízio de chaves/modelos do Gemini com imagem. Devolve (texto, modelo) ou (None, None)."""
+    modelos_fora = set()
     for idx, chave, modelo in gemini_chaves.combinacoes(_CHAVES_GEMINI, modelos or MODELOS_GEMINI_ROTACAO):
+        if modelo in modelos_fora:
+            continue
         try:
             r = _chamar_gemini(
                 modelo, [], prompt,
@@ -997,6 +1014,7 @@ Tarefa — Analisar e descrever a imagem:
 - NUNCA invente ou chute detalhes escuros, borrados ou cortados; se não der para ver algo direito, admita de forma fofa ("hmm tá meio escuro pra ver isso :(").
 - Vá direto ao que está na imagem, sem introduções formais ou robóticas.""",
                 max_tokens=max_tokens, chave_api=chave, idx_chave=idx, imagem_jpeg=imagem_jpeg,
+                timeout=timeout, thinking=thinking, json_resposta=json_resposta,
             )
             if r["tipo"] == "texto":
                 return r["conteudo"], f"Gemini ({modelo}, chave {idx + 1})"
@@ -1008,9 +1026,12 @@ Tarefa — Analisar e descrever a imagem:
                     gemini_chaves.marcar_esgotado(idx, modelo)
                 else:
                     gemini_chaves.marcar_cooldown(idx, modelo)
-            elif status in (500, 502, 503, 504):
-                gemini_chaves.marcar_cooldown(idx, modelo, 15)
-            print(f"[AVISO Gemini visão ({modelo}, chave {idx + 1})]: {e}")
+            elif status in (500, 502, 503, 504) or isinstance(e, requests.exceptions.Timeout):
+                # modelo sobrecarregado: a outra chave vai dar o mesmo erro, então pula o modelo todo
+                gemini_chaves.marcar_cooldown_modelo(modelo, 30)
+                modelos_fora.add(modelo)
+            corpo = (resp.text or "")[:200].replace("\n", " ") if resp is not None else ""
+            print(f"[AVISO Gemini visão ({modelo}, chave {idx + 1})]: {e} {corpo}")
     return None, None
 
 def _obter_ferramentas_permitidas(user_id):
@@ -1242,11 +1263,51 @@ def _atalho_luz(texto, user_id):
     from acoes.casa import acao_controlar_luz
     return acao_controlar_luz(acao, comodo)
 
+
+# "oswaldo objetivo, <o que fazer>" (ou "novo objetivo: ...") inicia o agente de objetivos; "para o objetivo" cancela.
+# Só o dono, e direto para a função (não passa pelo modelo, então não existe chance de ele só dizer que fez).
+_ATALHO_OBJETIVO = re.compile(
+    r"^\s*(?:(?:os[wv]aldo|osw)\b[\s,.:;-]*)?(?:(?:novo|seu|meu)\s+)?objetivo\b(?:\s+(?:novo|agora|é|eh))*[\s,.:;-]*(?P<alvo>\S.{2,})$",
+    re.IGNORECASE | re.DOTALL,
+)
+_ATALHO_PARAR_OBJETIVO = re.compile(
+    r"^\s*(?:(?:os[wv]aldo|osw)\b[\s,.:;-]*)?(?:(?:por favor|pf|pfv)[\s,]+)?"
+    r"(?:(?:para|pare|parar|cancela\w*|aborta\w*|interrompe\w*)\s+(?:o\s+|a\s+|esse\s+|essa\s+|este\s+|esta\s+)?(?P<explicito>objetivo|tarefa)"
+    r"|(?:para|pare)\s+tudo)"
+    r"\s*(?:por favor|pf|pfv)?\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _atalho_objetivo(texto, user_id):
+    if user_id != MEU_USUARIO_ID:
+        return None
+    from acoes.monitor import acao_iniciar_objetivo, acao_parar_objetivo, objetivo_em_andamento
+
+    m = _ATALHO_PARAR_OBJETIVO.match(texto)
+    if m:
+        # "para tudo" só vale se houver objetivo rodando; "para o objetivo" sempre responde
+        if m.group("explicito") or objetivo_em_andamento():
+            return acao_parar_objetivo()
+        return None
+
+    m = _ATALHO_OBJETIVO.match(texto)
+    if m:
+        return acao_iniciar_objetivo(m.group("alvo").strip())
+    return None
+
+
 def responder_ia(texto, sessao="principal", user_id=MEU_USUARIO_ID, nome_pessoa=None):
     texto = texto.strip()
 
     if not texto:
         return "Não recebi nenhuma mensagem."
+
+    resposta_objetivo = _atalho_objetivo(texto, user_id)
+    if resposta_objetivo is not None:
+        print(f"[IA] Atalho direto de objetivo (sem passar pelo modelo) para {nome_pessoa} ({user_id})")
+        _registrar_acao_no_historico(sessao, texto, resposta_objetivo)
+        return resposta_objetivo
 
     resposta_direta = _atalho_luz(texto, user_id)
     if resposta_direta is not None:
