@@ -835,7 +835,7 @@ def _montar_prompt_sistema(user_id, nome_pessoa):
     return "\n\n".join(blocos)
 
 
-def _chamar_gemini(modelo, historico, texto, prompt_sistema=PROMPT_SISTEMA, max_tokens=4096, tools=None, forcar_ferramenta=False, chave_api=None, idx_chave=None, imagem_jpeg=None, timeout=20, thinking=None, json_resposta=False):
+def _chamar_gemini(modelo, historico, texto, prompt_sistema=PROMPT_SISTEMA, max_tokens=4096, tools=None, forcar_ferramenta=False, chave_api=None, idx_chave=None, imagem_jpeg=None, timeout=20, thinking=None, json_resposta=False, media_resolution=None):
     conteudos = [
         {
             "role": "model" if msg["role"] == "assistant" else "user",
@@ -870,6 +870,8 @@ def _chamar_gemini(modelo, historico, texto, prompt_sistema=PROMPT_SISTEMA, max_
         payload["generationConfig"]["responseMimeType"] = "application/json"
     if thinking:
         payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": thinking}
+    if media_resolution:
+        payload["generationConfig"]["mediaResolution"] = f"MEDIA_RESOLUTION_{media_resolution}"
 
     if tools:
         payload["tools"] = tools
@@ -880,9 +882,10 @@ def _chamar_gemini(modelo, historico, texto, prompt_sistema=PROMPT_SISTEMA, max_
         }
 
     resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
-    if resp.status_code == 400 and thinking:
-        # o modelo não aceitou thinkingLevel: tenta de novo sem ele
+    if resp.status_code == 400 and (thinking or media_resolution):
+        # o modelo não aceitou thinkingLevel/mediaResolution: tenta de novo sem eles
         payload["generationConfig"].pop("thinkingConfig", None)
+        payload["generationConfig"].pop("mediaResolution", None)
         resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
     resp.raise_for_status()
     if idx_chave is not None:
@@ -992,12 +995,9 @@ def _executar_ia_com_fallback(historico, texto, prompt_sistema, max_tokens=600, 
     return resultado, modelo_usado
 
 def descrever_imagem_gemini(imagem_jpeg, prompt, max_tokens=2048, prompt_sistema=None, modelos=None,
-                            timeout=35, thinking=None, json_resposta=False):
+                            timeout=35, thinking=None, json_resposta=False, media_resolution=None):
     """Tenta o rodízio de chaves/modelos do Gemini com imagem. Devolve (texto, modelo) ou (None, None)."""
-    modelos_fora = set()
     for idx, chave, modelo in gemini_chaves.combinacoes(_CHAVES_GEMINI, modelos or MODELOS_GEMINI_ROTACAO):
-        if modelo in modelos_fora:
-            continue
         try:
             r = _chamar_gemini(
                 modelo, [], prompt,
@@ -1015,6 +1015,7 @@ Tarefa — Analisar e descrever a imagem:
 - Vá direto ao que está na imagem, sem introduções formais ou robóticas.""",
                 max_tokens=max_tokens, chave_api=chave, idx_chave=idx, imagem_jpeg=imagem_jpeg,
                 timeout=timeout, thinking=thinking, json_resposta=json_resposta,
+                media_resolution=media_resolution,
             )
             if r["tipo"] == "texto":
                 return r["conteudo"], f"Gemini ({modelo}, chave {idx + 1})"
@@ -1027,9 +1028,8 @@ Tarefa — Analisar e descrever a imagem:
                 else:
                     gemini_chaves.marcar_cooldown(idx, modelo)
             elif status in (500, 502, 503, 504) or isinstance(e, requests.exceptions.Timeout):
-                # modelo sobrecarregado: a outra chave vai dar o mesmo erro, então pula o modelo todo
-                gemini_chaves.marcar_cooldown_modelo(modelo, 30)
-                modelos_fora.add(modelo)
+                # sobrecarga momentânea: descansa só esta chave por poucos segundos e segue para a próxima chave
+                gemini_chaves.marcar_cooldown(idx, modelo, 6)
             corpo = (resp.text or "")[:200].replace("\n", " ") if resp is not None else ""
             print(f"[AVISO Gemini visão ({modelo}, chave {idx + 1})]: {e} {corpo}")
     return None, None

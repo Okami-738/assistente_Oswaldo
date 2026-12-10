@@ -1145,6 +1145,9 @@ def loop_vigia_temperatura():
 _INPUT_MOUSE, _INPUT_KEYBOARD = 0, 1
 _BOTOES_MOUSE = {"esquerdo": (0x0002, 0x0004), "direito": (0x0008, 0x0010)}   # (apertar, soltar)
 _MOUSEEVENTF_WHEEL = 0x0800
+_MOUSEEVENTF_MOVE = 0x0001          # movimento RELATIVO (sem o flag ABSOLUTE): é o que gira a câmera de um jogo com o mouse preso
+_KEYEVENTF_SCANCODE = 0x0008
+_MAPVK_VK_TO_VSC = 0
 _KEYEVENTF_EXTENDEDKEY, _KEYEVENTF_KEYUP, _KEYEVENTF_UNICODE = 0x0001, 0x0002, 0x0004
 
 
@@ -1180,19 +1183,25 @@ def _enviar_input(*entradas):
     ctypes.windll.user32.SendInput(len(entradas), arr, ctypes.sizeof(_INPUT))
 
 
-def _mouse_input(flags, dados=0):
+def _mouse_input(flags, dados=0, dx=0, dy=0):
     e = _INPUT()
     e.type = _INPUT_MOUSE
-    e.u.mi = _MOUSEINPUT(0, 0, dados & 0xFFFFFFFF, flags, 0, 0)
+    e.u.mi = _MOUSEINPUT(dx, dy, dados & 0xFFFFFFFF, flags, 0, 0)
     return e
 
 
-def _tecla_input(vk=0, subir=False, unicode_=None):
+def _tecla_input(vk=0, subir=False, unicode_=None, scancode=False):
     e = _INPUT()
     e.type = _INPUT_KEYBOARD
     if unicode_ is not None:
         flags = _KEYEVENTF_UNICODE | (_KEYEVENTF_KEYUP if subir else 0)
         e.u.ki = _KEYBDINPUT(0, unicode_, flags, 0, 0)
+    elif scancode:
+        # jogos com DirectInput/raw input ignoram tecla que chega só com o código virtual: manda o scancode da tecla
+        scan = ctypes.windll.user32.MapVirtualKeyW(vk, _MAPVK_VK_TO_VSC)
+        flags = (_KEYEVENTF_SCANCODE | (_KEYEVENTF_EXTENDEDKEY if vk in _TECLAS_ESTENDIDAS else 0)
+                 | (_KEYEVENTF_KEYUP if subir else 0))
+        e.u.ki = _KEYBDINPUT(0, scan, flags, 0, 0)
     else:
         flags = (_KEYEVENTF_EXTENDEDKEY if vk in _TECLAS_ESTENDIDAS else 0) | (_KEYEVENTF_KEYUP if subir else 0)
         e.u.ki = _KEYBDINPUT(vk, 0, flags, 0, 0)
@@ -1265,6 +1274,59 @@ def teclado_digitar(texto):
             unidade = int.from_bytes(dados[i:i + 2], "little")
             _enviar_input(_tecla_input(unicode_=unidade), _tecla_input(subir=True, unicode_=unidade))
         time.sleep(0.02)
+
+
+def _esperar_input(segundos, parar=None):
+    """Espera `segundos`; um threading.Event `parar` (se vier) só encurta a espera."""
+    if parar is not None:
+        parar.wait(segundos)
+    else:
+        time.sleep(segundos)
+
+
+def teclado_segurar(combo, segundos, parar=None, scancode=True):
+    """Segura a(s) tecla(s) apertada(s) por `segundos` e depois solta ('w', 'shift+w', 'space').
+    Devolve False, sem apertar nada, se alguma tecla não for reconhecida.
+    scancode=True manda o scancode da tecla (jogos com DirectInput/raw input ignoram tecla só com código virtual).
+    A tecla só é solta aqui, no fim da própria ação: não há "soltar tudo" em outro lugar, então se o processo
+    morrer no meio do tempo a tecla fica apertada."""
+    vks = [_vk_de(p) for p in re.split(r"\s*\+\s*", str(combo).strip()) if p]
+    if not vks or any(v is None for v in vks):
+        return False
+    for vk in vks:
+        _enviar_input(_tecla_input(vk, scancode=scancode))
+        time.sleep(0.02)
+    _esperar_input(segundos, parar)
+    for vk in reversed(vks):
+        _enviar_input(_tecla_input(vk, subir=True, scancode=scancode))
+        time.sleep(0.02)
+    return True
+
+
+def mouse_segurar(botao, segundos, parar=None):
+    """Segura o botão do mouse ('esquerdo' ou 'direito') apertado por `segundos`, SEM mexer o cursor, e solta.
+    Devolve False, sem apertar nada, se o botão não for reconhecido. Mesma observação do teclado_segurar sobre soltar."""
+    if botao not in _BOTOES_MOUSE:
+        return False
+    apertar, soltar = _BOTOES_MOUSE[botao]
+    _enviar_input(_mouse_input(apertar))
+    _esperar_input(segundos, parar)
+    _enviar_input(_mouse_input(soltar))
+    return True
+
+
+def mouse_olhar(dx, dy):
+    """Move o mouse RELATIVAMENTE (câmera de jogo com o mouse preso): dx > 0 vai para a direita, dy > 0 para baixo,
+    em pixels do mouse. Vai em pedaços de uns 25 px, para o jogo não descartar um salto grande."""
+    dx, dy = int(dx), int(dy)
+    if not (dx or dy):
+        return
+    n = max(1, min(60, max(abs(dx), abs(dy)) // 25))
+    for i in range(1, n + 1):
+        px = round(dx * i / n) - round(dx * (i - 1) / n)
+        py = round(dy * i / n) - round(dy * (i - 1) / n)
+        _enviar_input(_mouse_input(_MOUSEEVENTF_MOVE, 0, px, py))
+        time.sleep(0.008)
 
 
 # ===================== Janelas: listar, focar, mover entre monitores =====================

@@ -481,15 +481,34 @@ def responder_confirmacao_monitor(aceitou):
 # Roda em segundo plano: tira print -> o Gemini decide UMA ação (clicar, digitar, esperar, focar janela...) ->
 # executa -> confere no passo seguinte (print + lista real de janelas) -> repete até concluir, falhar,
 # estourar o limite ou ser cancelado.
-MODELOS_OBJETIVO = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+MODELOS_OBJETIVO = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]   # o 3.5 responde em ~4s; o 3.1 levava 10-14s (ou estourava o timeout)
+MODELOS_OBJETIVO_FORTE = ["gemini-4-hydrogen"]   # modelo maior: só entra nos passos em que o agente trava (ver _precisa_modelo_forte); se estiver indisponível, cai para os lite
+OBJETIVO_TIMEOUT_IA_FORTE = 20       # o modelo maior é mais lento que os lite, mas não vale esperar 40s por ele (o rodízio ainda tenta cada chave)
+OBJETIVO_PASSOS_SEM_FORTE = 8        # se o modelo maior falhar (timeout/erro), fica desligado por tantos passos deste objetivo
+OBJETIVO_MAX_FOCOS_SEGUIDOS = 2      # trocas de janela (focar_janela) seguidas, sem nenhuma ação útil no meio; a próxima é recusada
+OBJETIVO_SEGURAR_MAX = 120           # segundos: teto de UMA ação de segurar tecla/botão (só pega número absurdo vindo do modelo)
+OBJETIVO_OLHAR_MAX = 3000            # pixels: teto de UM movimento relativo do mouse (olhar)
+OBJETIVO_TECLADO_SCANCODE = True     # segurar_tecla manda scancode (jogos com DirectInput/raw input ignoram tecla só com código virtual)
+OBJETIVO_ESTAVEL_JOGO = 0.5          # espera pela tela depois de segurar/olhar: num jogo a tela nunca "para", não adianta esperar
+OBJETIVO_NOTA_MAX_ITENS = 30         # anotações do agente (fatos lidos na tela): máximo de itens guardados
+OBJETIVO_NOTA_MAX_CHARS = 3000       # ... e de caracteres no total (as mais antigas saem primeiro)
+OBJETIVO_NOTA_ITEM_MAX = 600         # tamanho máximo de uma anotação (cabe uma lista curta de nomes)
+OBJETIVO_THINKING_FORTE = "low"      # raciocínio do modelo maior (se ele não aceitar, o _chamar_gemini repete sem)
+OBJETIVO_PAUSA_ENTER = 0.15          # segundos entre digitar o texto e apertar enter (digitar com "enter": true)
+OBJETIVO_ESTAVEL_DIGITAR = 1.5       # espera máxima pela tela depois de só digitar (sem enter): quase nada muda
+OBJETIVO_MAX_RECUSAS_CONCLUSAO = 3   # quantas vezes o 'concluir' pode ser recusado (sem evidência / verificador discordou) antes de desistir
 OBJETIVO_MONITOR = 1                  # tela que ele vê no começo (depois acompanha a janela que ele foca/move)
 OBJETIVO_MAX_PASSOS = 30
 OBJETIVO_LIMITE_MIN = 8               # minutos
-OBJETIVO_PAUSA = 1.5                  # segundos para a tela reagir depois de cada ação
+OBJETIVO_PAUSA = 0.8                  # pausa mínima depois de cada ação, antes de checar se a tela estabilizou
+OBJETIVO_ESTAVEL_MAX = 5.0            # segundos esperando a tela parar de mudar depois de clicar/digitar
+OBJETIVO_LARGURA_IMAGEM = 1920        # largura máxima da captura enviada ao modelo (antes 1600)
+OBJETIVO_QUALIDADE_JPEG = 92
+OBJETIVO_TIMEOUT_IA = 25              # falha rápido e cai para a outra chave/modelo
+OBJETIVO_MAX_FALHAS_IA = 6            # falhas seguidas (todas as chaves e modelos) antes de desistir
 OBJETIVO_ESPERA_ABRIR = 3             # segundos de espera depois de abrir um link
 OBJETIVO_ESPERA_JANELA_NOVA = 10      # segundos esperando uma janela nova aparecer depois de abrir um programa
 OBJETIVO_LIMIAR_TELA = 1.5            # sensibilidade para "a tela mudou" (menor = mais sensível; o do monitor é 5)
-OBJETIVO_TOLERANCIA_MOUSE = 80        # px: mouse mais longe que isso de onde ele deixou = você assumiu o controle
 OBJETIVO_PEDIR_AUTORIZACAO = True     # ações sensíveis pedem s/n (chat ou Ctrl+PgUp / Ctrl+PgDn)
 OBJETIVO_ESPERA_AUTORIZACAO = 45      # segundos; sem resposta, a ação NÃO é feita
 
@@ -497,11 +516,14 @@ _ACOES_JANELA = {
     "focar_janela": "focar", "mover_janela": "mover", "maximizar_janela": "maximizar",
     "minimizar_janela": "minimizar", "restaurar_janela": "restaurar",
 }
+_ACOES_JOGO = {"segurar_tecla", "segurar_botao", "olhar"}      # mãos para jogos: segurar tecla/botão por um tempo e girar a câmera
 _ACOES_OBJETIVO = {
-    "clicar", "duplo_clique", "clique_direito", "digitar", "tecla", "rolar",
-    "esperar", "abrir_programa", "abrir_link", "concluir", "falhar", *_ACOES_JANELA,
+    "clicar", "duplo_clique", "arrastar", "clique_direito", "digitar", "tecla", "rolar",
+    "esperar", "abrir_programa", "abrir_link", "concluir", "falhar", *_ACOES_JANELA, *_ACOES_JOGO,
 }
-_ACOES_QUE_MEXEM = {"clicar", "duplo_clique", "clique_direito", "digitar", "tecla", "rolar"}
+_ACOES_QUE_MEXEM = {"clicar", "duplo_clique", "clique_direito", "arrastar", "digitar", "tecla", "rolar", *_ACOES_JOGO}
+# alvos de clique que são campos de texto: o digitar seguinte limpa o campo antes (ctrl+a), para não misturar com texto antigo
+_CAMPO_TEXTO = re.compile(r"campo|barra|busca|pesquis|search|caixa|endere[cç]o|url|input|nome|t[ií]tulo|e-?mail|filtro", re.IGNORECASE)
 _SENSIVEL = re.compile(
     r"\b(?:compr\w+|pag(?:ar|amento\w*|o)|finalizar|assin\w+|exclu\w+|delet\w+|apag\w+|remov\w+|desinstal\w+|"
     r"senha|cart[aã]o|pix|cvv)\b|alt\s*\+\s*f4|ctrl\s*\+\s*shift\s*\+\s*del\w*",
@@ -513,13 +535,14 @@ PROMPT_SISTEMA_OBJETIVO = (
     "de UMA tela e a lista real das janelas abertas.\n"
     "Responda SOMENTE com um JSON, sem markdown, neste formato (campos que não se aplicam podem ser omitidos):\n"
     '{"pensamento": "o que você vê e por que escolheu esta ação (1 frase)", '
-    '"acao": "clicar | duplo_clique | clique_direito | digitar | tecla | rolar | esperar | abrir_programa | abrir_link | '
-    'focar_janela | mover_janela | maximizar_janela | minimizar_janela | restaurar_janela | concluir | falhar", '
-    '"alvo": "descrição curta do elemento", "box_2d": [ymin, xmin, ymax, xmax], "texto": "...", "tela": 1, '
-    '"direcao": "cima | baixo", "segundos": 3, "sensivel": false, "resumo": "..."}\n'
+    '"acao": "clicar | duplo_clique | clique_direito | arrastar | digitar | tecla | rolar | esperar | abrir_programa | abrir_link | '
+    'focar_janela | mover_janela | maximizar_janela | minimizar_janela | restaurar_janela | segurar_tecla | segurar_botao | olhar | concluir | falhar", '
+    '"alvo": "descrição curta do elemento", "box_2d": [ymin, xmin, ymax, xmax], "box_destino": [ymin, xmin, ymax, xmax], '
+    '"limpar": false, "enter": false, "texto": "...", "tela": 1, '
+    '"direcao": "cima | baixo", "segundos": 3, "dx": 0, "dy": 0, "sensivel": false, "resumo": "...", "evidencia": "...", "anotar": "..."}\n'
     "Regras:\n"
     "- Uma ação por resposta.\n"
-    "- box_2d: coordenadas normalizadas de 0 a 1000, só para clicar/duplo_clique/clique_direito/rolar, "
+    "- box_2d: coordenadas normalizadas de 0 a 1000, só para clicar/duplo_clique/clique_direito/arrastar/rolar, "
     "envolvendo apenas o elemento (botão, campo, item de lista).\n"
     "- digitar: o texto vai em \"texto\" (clique antes no campo, se preciso). O que você digita vai para a janela EM FOCO: "
     "confira na lista qual está em foco. tecla: a combinação vai em \"texto\" com nomes em inglês "
@@ -532,11 +555,54 @@ PROMPT_SISTEMA_OBJETIVO = (
     "ver a tela onde a janela ficou.\n"
     "- abrir_programa / abrir_link: use UMA vez para cada programa/link. O resultado diz se uma janela nova apareceu; "
     "se não apareceu, olhe a lista antes de pensar em abrir de novo (o programa pode já estar aberto, só escondido).\n"
+    "- digitar só vale se um campo de texto JÁ está com foco: o passo anterior precisa ter sido um clique NO campo (ou uma tecla que o "
+    "foca, como ctrl+l ou ctrl+f). Sem isso o código recusa o digitar. Se o clique no campo não mudou nada na tela, ele pode ter "
+    "errado: veja o círculo vermelho e clique de novo em outro ponto do campo antes de digitar.\n"
+    "- arrastar: vai de box_2d (onde começa) até box_destino (onde termina), ambos de 0 a 1000. Use para desenhar, mover itens, "
+    "selecionar texto e barras de deslizar.\n"
+    "- digitar em campo que pode ter texto antigo (busca, endereço, nome, mensagem): coloque 'limpar': true; o código aperta "
+    "ctrl+a antes e o texto novo SUBSTITUI o antigo. Depois de digitar, confira na captura se o campo mostra só o que você queria; "
+    "se ficou texto misturado, clique no campo, use tecla ctrl+a e digite de novo.\n"
+    "- digitar com \"enter\": true digita o texto e aperta Enter na MESMA ação. Use sempre que o texto vai ser enviado ou buscado "
+    "(mensagem de chat, pesquisa, endereço, comando): assim você não gasta um passo só para apertar enter. Deixe false só se "
+    "quiser apenas preencher o campo. Se isso enviar uma mensagem, marque também sensivel: true.\n"
+    "- NUNCA aperte enter logo depois de um digitar com \"enter\": true: o enter já foi apertado. Se nada aconteceu, o programa "
+    "pode estar demorando para responder: use esperar e olhe de novo (enter repetido pode disparar outra coisa).\n"
+    "- anotar (opcional, em QUALQUER ação): se a captura mostra algo que você vai precisar depois (uma lista de nomes, "
+    "resultados de pesquisa, um número, o estado de algo como \"X já está instalado\"), escreva em \"anotar\" ANTES de sair daquela tela, "
+    "na mesma ação, sem gastar um passo extra. As capturas dos passos anteriores somem; as suas ANOTAÇÕES ficam e voltam a "
+    "cada passo. Escreva fatos curtos e literais (nomes exatos, na ordem em que aparecem).\n"
+    "- NUNCA monte uma lista, nome ou dado de memória (do que você \"sabe\"): use só o que está na captura atual ou nas suas ANOTAÇÕES. "
+    "Se o objetivo depende de uma lista (indicados, resultados, arquivos), primeiro abra a fonte, leia a lista INTEIRA na captura e anote; "
+    "se não coube na tela, role e anote o resto. Só depois aja sobre os itens.\n"
+    "- Antes de escolher o próximo item, confira as ANOTAÇÕES e as RESTRIÇÕES DO DONO: não refaça o que já foi verificado ou feito "
+    "e nunca insista no que o dono negou.\n"
+    "- Pesquisar na web: não abra a página inicial do Google para digitar lá. Use abrir_link com a URL de busca, sem espaços "
+    "(ex.: https://www.google.com/search?q=termos+da+busca), ou ctrl+l e digite os termos direto na barra de endereços com \"enter\": true.\n"
+    "- Não saia da fonte no meio da coleta: se o objetivo pede para pesquisar, ler ou listar algo, termine de ler o que é relevante "
+    "(role até o fim, abra as categorias ou páginas pedidas) e anote o que pode precisar ANTES de ir para a próxima parte "
+    "(outro programa, pasta ou janela). Só volte à fonte se faltar algo que as ANOTAÇÕES não têm, e diga no pensamento o que falta.\n"
+    "- Trocar de janela (focar_janela) não faz nada por si só: depois de focar, a próxima ação tem que ser ÚTIL nela (clicar, rolar, "
+    "digitar, anotar). Não fique alternando entre duas janelas: o código recusa a 3ª troca seguida.\n"
+    "- PASTAS: o Explorer de Arquivos pode ter várias janelas. Se o nome da pasta está entre os programas conhecidos, abra-a com "
+    "abrir_programa (abre uma janela direto nela). Não use focar_janela num Explorer que está em OUTRA pasta e não navegue clicando "
+    "de pasta em pasta quando existe esse atalho.\n"
+    "- JOGOS (segurar_tecla, segurar_botao, olhar): só valem quando a janela em foco é o jogo. segurar_tecla: a tecla (ou combinação, "
+    "ex.: w, shift+w, space) vai em \"texto\" e o tempo em \"segundos\"; ela é apertada, mantida e depois solta. O personagem só se "
+    "mexe enquanto a ação roda: entre um passo e outro ele fica parado. segurar_botao: \"texto\" é esquerdo ou direito e \"segundos\" "
+    "é quanto tempo (0.1 vale como um clique rápido). olhar: gira a câmera com movimento RELATIVO do mouse (\"dx\" positivo vira para "
+    "a direita, \"dy\" positivo olha para baixo, em pixels do mouse). Com o mouse preso ao jogo NÃO use clicar/box_2d para mirar: use "
+    "olhar e segurar_botao. A escala de olhar varia com a sensibilidade do jogo: gire pouco (ex.: dx 100), veja quanto girou na "
+    "captura, ajuste e anote a calibração em \"anotar\".\n"
+    "- Se a captura tem um círculo vermelho, ele marca onde você clicou no passo anterior (é só uma marca, não existe na tela). "
+    "Se não está em cima do elemento que você queria, o clique errou: corrija o box_2d, sem repetir igual.\n"
     "- esperar: use quando algo estiver carregando; \"segundos\" de 1 a 20.\n"
     "- Antes de agir, confira se a ação anterior deu certo. Se não deu, tente outro caminho; nunca repita uma ação que não funcionou.\n"
     "- sensivel: true se a ação comprar, pagar, enviar mensagem ou dados, apagar/remover/desinstalar algo, "
     "instalar programa, digitar senha ou dado pessoal, ou confirmar algo irreversível.\n"
-    "- concluir: só quando a captura MOSTRA que o objetivo foi cumprido; \"resumo\" diz o resultado. "
+    "- concluir: só quando a captura MOSTRA que o objetivo foi cumprido; \"resumo\" diz o resultado e \"evidencia\" (OBRIGATÓRIA) diz o que está visível na captura que prova isso "
+    "(texto lido, janela, estado). Ações NEGADAS pelo dono não foram feitas e não contam. Um verificador independente "
+    "confere a sua conclusão: sem prova visível ela é recusada e você continua. "
     "falhar: se for impossível ou estiver travado (botão não existe, sem permissão...); \"resumo\" explica o motivo.\n"
     "- Nunca invente elementos que não estão visíveis na captura nem na lista de janelas."
 )
@@ -641,6 +707,17 @@ def _janela_do_programa(janelas, nome, caminho=""):
     longos, o nome dentro do título/exe. Nomes curtos (ex.: "obs") só valem pelo executável."""
     from acoes.sistema import _sem_acento
     nome = (nome or "").strip().lower()
+    if nome == "explorador":
+        return None            # o Explorer abre quantas janelas forem precisas: ter uma aberta (em qualquer pasta) não impede abrir outra
+    caminho_exp = os.path.expandvars(str(caminho).strip().strip('"'))
+    if caminho_exp and os.path.isdir(caminho_exp):
+        # pasta cadastrada: só conta como "já aberta" uma janela do Explorer cujo título é o nome DESSA pasta
+        pasta = _sem_acento(os.path.basename(caminho_exp.rstrip("\\/")) or caminho_exp).strip().lower()
+        for j in janelas:
+            titulo = re.sub(r"\s[–-]\s(explorador de arquivos|file explorer)$", "", j["titulo"], flags=re.IGNORECASE)
+            if j.get("exe") == "explorer.exe" and _sem_acento(titulo).strip().lower() == pasta:
+                return j
+        return None
     exes = set(_EXES_PROGRAMA.get(nome, ()))
     base = os.path.basename(str(caminho).strip('"').split('" ')[0].split(" --")[0]).lower()
     if base.endswith(".exe") and base not in ("update.exe", "cmd.exe", "powershell.exe"):
@@ -674,6 +751,65 @@ def _programa_ja_aberto(sis, texto):
     return chave, _janela_do_programa(sis.listar_janelas(), chave, progs[chave])
 
 
+def _jpeg_ia(img):
+    """JPEG da captura para o modelo: até OBJETIVO_LARGURA_IMAGEM de largura, qualidade alta (texto pequeno precisa de nitidez)."""
+    from PIL import Image
+    if img.width > OBJETIVO_LARGURA_IMAGEM:
+        img = img.resize((OBJETIVO_LARGURA_IMAGEM, int(img.height * OBJETIVO_LARGURA_IMAGEM / img.width)), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=OBJETIVO_QUALIDADE_JPEG)
+    return buf.getvalue()
+
+
+def _com_marca(img, geo, ponto):
+    """Cópia da captura com um círculo vermelho no ponto (coordenadas do desktop) onde o último clique caiu."""
+    if not ponto:
+        return img
+    from PIL import ImageDraw
+    px = (ponto[0] - geo["left"]) / geo["width"] * img.width
+    py = (ponto[1] - geo["top"]) / geo["height"] * img.height
+    if not (0 <= px < img.width and 0 <= py < img.height):
+        return img
+    out = img.copy()
+    dr = ImageDraw.Draw(out)
+    r = max(12, img.width // 110)
+    dr.ellipse([px - r, py - r, px + r, py + r], outline=(255, 0, 0), width=3)
+    dr.ellipse([px - 2, py - 2, px + 2, py + 2], fill=(255, 0, 0))
+    return out
+
+
+def _esperar_tela_estavel(tela, parar, max_s=None):
+    """Espera a tela parar de mudar (duas leituras seguidas iguais), até max_s: o modelo só olha depois que a UI reagiu."""
+    from acoes.captura import acao_capturar_tela_geo
+    fim = time.time() + (OBJETIVO_ESTAVEL_MAX if max_s is None else max_s)
+    anterior, iguais = None, 0
+    while time.time() < fim and not parar.is_set():
+        try:
+            png, _ = acao_capturar_tela_geo(tela)
+        except Exception:
+            return
+        mini = _miniatura(png)
+        if anterior is not None:
+            iguais = 0 if _mudou_local(anterior, mini, OBJETIVO_LIMIAR_TELA) else iguais + 1
+            if iguais >= 2:
+                return
+        anterior = mini
+        parar.wait(0.4)
+
+
+def _arrastar(sis, x0, y0, x1, y1):
+    apertar, soltar = sis._BOTOES_MOUSE["esquerdo"]
+    sis.mouse_mover(x0, y0)
+    time.sleep(0.08)
+    sis._enviar_input(sis._mouse_input(apertar))
+    passos = 14
+    for i in range(1, passos + 1):
+        sis.mouse_mover(x0 + (x1 - x0) * i // passos, y0 + (y1 - y0) * i // passos)
+        time.sleep(0.02)
+    time.sleep(0.05)
+    sis._enviar_input(sis._mouse_input(soltar))
+
+
 def _esperar_janela_nova(sis, antes, parar, limite):
     """Depois de abrir um programa: espera aparecer uma janela que não existia (ou estoura o limite)."""
     fim = time.time() + limite
@@ -686,6 +822,121 @@ def _esperar_janela_nova(sis, antes, parar, limite):
     return []
 
 
+def _segundos_segurar(d):
+    """Tempo de UMA ação de segurar tecla/botão: padrão 1s, entre 0.05s e OBJETIVO_SEGURAR_MAX."""
+    try:
+        s = float(d.get("segundos") or 1)
+    except (TypeError, ValueError, OverflowError):
+        s = 1.0
+    if s != s:                                   # NaN
+        s = 1.0
+    return max(0.05, min(float(OBJETIVO_SEGURAR_MAX), s))
+
+
+def _deltas_olhar(d):
+    """(dx, dy) do movimento relativo do mouse, em pixels, limitados a ±OBJETIVO_OLHAR_MAX."""
+    def _n(v):
+        try:
+            return int(float(v or 0))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    lim = OBJETIVO_OLHAR_MAX
+    return max(-lim, min(lim, _n(d.get("dx")))), max(-lim, min(lim, _n(d.get("dy"))))
+
+
+def _descricao_jogo(acao, d, txt):
+    if acao == "segurar_tecla":
+        return f"segurar tecla {txt} por {_segundos_segurar(d):g}s"
+    if acao == "segurar_botao":
+        return f"segurar botão {txt} por {_segundos_segurar(d):g}s"
+    dx, dy = _deltas_olhar(d)
+    return f"olhar dx={dx} dy={dy}"
+
+
+def _texto_notas(itens):
+    return "\n".join(f"- {x}" for x in itens)
+
+
+_NOTA_VAZIA = {"nenhuma", "nenhum", "nada", "n/a", "na", "-", "null", "none", "false"}
+
+
+def _registrar_anotacao(anotacoes, valor):
+    """Guarda o(s) fato(s) que o agente pediu para anotar (campo "anotar"). Devolve só os itens realmente novos.
+    Passou do limite de itens ou de caracteres, as anotações mais antigas saem."""
+    if valor is None or valor is False:
+        return []
+    brutos = valor if isinstance(valor, (list, tuple)) else [valor]
+    novos = []
+    for b in brutos:
+        item = re.sub(r"\s+", " ", str(b or "")).strip()[:OBJETIVO_NOTA_ITEM_MAX]
+        if len(item) < 3 or item.lower() in _NOTA_VAZIA or item.lower() in (x.lower() for x in anotacoes):
+            continue
+        anotacoes.append(item)
+        novos.append(item)
+    while len(anotacoes) > OBJETIVO_NOTA_MAX_ITENS or (len(anotacoes) > 1 and sum(map(len, anotacoes)) > OBJETIVO_NOTA_MAX_CHARS):
+        anotacoes.pop(0)
+    return novos
+
+
+PROMPT_SISTEMA_VERIFICACAO = (
+    "Você é um VERIFICADOR independente. Um agente controla um PC Windows para cumprir um OBJETIVO e diz que terminou. "
+    "Você recebe o objetivo, o histórico das ações do agente, a lista real de janelas, a captura ATUAL da tela e a alegação "
+    "do agente (resumo e evidência). Decida se a captura atual MOSTRA que o objetivo foi cumprido.\n"
+    "Seja cético: o agente costuma declarar sucesso cedo demais.\n"
+    "- Só aprove se o resultado está visível na captura (texto legível, janela, estado) ou na lista de janelas; "
+    "a palavra do agente sozinha não vale.\n"
+    "- Ações marcadas como NEGADO ou FALHOU não aconteceram e não contam.\n"
+    "- Se o objetivo pede que algo seja dito, escrito, aberto ou fechado, confira exatamente isso, "
+    "com os detalhes pedidos (nome, palavra, destino, quantidade).\n"
+    "- Na dúvida, reprove.\n"
+    'Responda SOMENTE com um JSON: {"cumprido": true, "motivo": "1 frase curta com o que você viu"}'
+)
+
+
+def _como_bool(v):
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "sim", "1")
+    return bool(v)
+
+
+def _precisa_modelo_forte(sem_mudanca, falhas_acao, falhas_ia, assinaturas, focos_seguidos=0):
+    """True nos passos em que o agente está travado: a tela não reage, as ações falham, o modelo respondeu lixo
+    ou ele repetiu a mesma ação. Assim que um passo dá certo esses contadores zeram e volta o modelo lite (mais rápido)."""
+    repetiu = len(assinaturas) >= 2 and assinaturas[-1] == assinaturas[-2] and assinaturas[-1][0] not in ("esperar", *_ACOES_JOGO)
+    return (sem_mudanca >= 2 or falhas_acao >= 2 or falhas_ia >= 1 or repetiu
+            or focos_seguidos >= OBJETIVO_MAX_FOCOS_SEGUIDOS)
+
+
+def _verificar_conclusao(objetivo, img, janelas_txt, historico, resumo, evidencia, anotacoes=(), usar_forte=True):
+    """Segunda opinião (modelo maior) antes de aceitar um 'concluir'.
+    Devolve (cumprido, motivo); cumprido é None se não deu para verificar."""
+    from acoes.captura import _extrair_json
+    from acoes.cerebro import descrever_imagem_gemini
+    negados = [h for h in historico if "NEGADO" in h]
+    prompt = (
+        f"OBJETIVO: {objetivo}\n"
+        f"Alegação do agente: {resumo}\n"
+        f"Evidência citada pelo agente: {evidencia}\n"
+        f"Janelas abertas agora:\n{janelas_txt}\n"
+        + ("Ações NEGADAS pelo dono (não foram feitas):\n" + "\n".join(negados) + "\n" if negados else "")
+        + ("Anotações do agente (contexto; NÃO são prova, a prova tem que estar na captura):\n" + _texto_notas(anotacoes) + "\n"
+           if anotacoes else "")
+        + "Últimas ações do agente (a última é a mais recente):\n"
+        + ("\n".join(historico[-12:]) or "(nenhuma)")
+        + "\n\nConfira a captura e responda com o JSON."
+    )
+    texto, _ = descrever_imagem_gemini(
+        _jpeg_ia(img), prompt, max_tokens=1500, prompt_sistema=PROMPT_SISTEMA_VERIFICACAO,
+        modelos=(MODELOS_OBJETIVO_FORTE + MODELOS_OBJETIVO) if usar_forte else MODELOS_OBJETIVO,
+        timeout=OBJETIVO_TIMEOUT_IA_FORTE if usar_forte else OBJETIVO_TIMEOUT_IA,
+        thinking=OBJETIVO_THINKING_FORTE if usar_forte else "low", json_resposta=True, media_resolution="HIGH",
+    )
+    d = _extrair_json(texto) if texto else None
+    if not isinstance(d, dict) or "cumprido" not in d:
+        return None, "o verificador não respondeu direito"
+    return _como_bool(d["cumprido"]), str(d.get("motivo") or "").strip()
+
+
 def _loop_objetivo(objetivo):
     from PIL import Image
     from acoes.captura import acao_capturar_tela_geo, geometria_telas, _para_jpeg, _extrair_json
@@ -696,8 +947,15 @@ def _loop_objetivo(objetivo):
     parar = _objetivo["parar"]
     inicio = time.time()
     historico, assinaturas = [], []
-    passo = falhas_ia = sem_mudanca = 0
-    ultima_pos = None
+    passo = falhas_ia = sem_mudanca = falhas_acao = recusas_conclusao = 0
+    anotacoes, restricoes = [], []   # fatos lidos na tela (campo anotar) e ações que o dono negou: voltam em TODO prompt, mesmo fora da janela do histórico
+    forte_off_ate = 0                # enquanto passo <= isto, o modelo forte está desligado (ele falhou há pouco)
+    focos_seguidos = 0               # focar_janela seguidos sem nenhuma ação útil no meio (ver OBJETIVO_MAX_FOCOS_SEGUIDOS)
+    print(f"[Objetivo] iniciado: {objetivo}")
+    marca = None                # onde o último clique caiu (desenhado em vermelho na captura seguinte)
+    anterior = (None, "")      # (ação, alvo) do passo anterior
+    foco_ok = False             # True depois de um clique/tecla: só então 'digitar' é aceito (senão o texto cai no vazio)
+    bloq_digitar = False        # True se o último digitar não mudou nada na tela: exige um novo clique no campo
     ultima_acao = None          # (miniatura antes da ação, se a ação mexe na tela) para conferir se a tela reagiu
     png = None
     tela_obj = OBJETIVO_MONITOR  # tela que o agente está vendo; acompanha a janela que ele foca/move
@@ -705,6 +963,8 @@ def _loop_objetivo(objetivo):
     abertos = set()             # programas/links que este objetivo já abriu (não reabre)
 
     def _fim(ok, resumo):
+        if anotacoes:
+            resumo = f"{resumo}\n📝 **Anotações:**\n" + _texto_notas(anotacoes)[:1200]
         _avisar(f"{'✅' if ok else '⚠️'} **Objetivo {'concluído' if ok else 'não concluído'}:** {resumo}",
                 bips=3 if ok else 1)
         if png:
@@ -720,11 +980,6 @@ def _loop_objetivo(objetivo):
         if time.time() - inicio > OBJETIVO_LIMITE_MIN * 60:
             _fim(False, f"passou de {OBJETIVO_LIMITE_MIN} min.")
             return
-        if ultima_pos is not None:
-            mx, my = sis.posicao_mouse()
-            if abs(mx - ultima_pos[0]) > OBJETIVO_TOLERANCIA_MOUSE or abs(my - ultima_pos[1]) > OBJETIVO_TOLERANCIA_MOUSE:
-                _avisar("✋ Você mexeu no mouse, então parei o objetivo para não atrapalhar.", bips=1)
-                return
 
         try:
             png, geo = acao_capturar_tela_geo(tela_obj)
@@ -745,7 +1000,16 @@ def _loop_objetivo(objetivo):
             mini_antes, mexeu = ultima_acao
             mudou = _mudou_local(mini_antes, mini, OBJETIVO_LIMIAR_TELA)
             if historico:
-                historico[-1] += " → a tela mudou" if mudou else " → a tela NÃO mudou"
+                if mudou:
+                    historico[-1] += " → a tela mudou"
+                else:
+                    historico[-1] += {
+                        "digitar": " → NADA mudou na tela: o texto provavelmente NÃO entrou em campo nenhum; clique no campo certo antes de digitar",
+                        "clicar": " → a tela NÃO mudou (o clique pode ter errado o alvo ou não ter feito nada; veja o círculo vermelho)",
+                        "duplo_clique": " → a tela NÃO mudou (o clique pode ter errado o alvo; veja o círculo vermelho)",
+                    }.get(anterior[0], " → a tela NÃO mudou")
+                    if anterior[0] == "digitar":
+                        bloq_digitar = True
             if mexeu:
                 sem_mudanca = 0 if mudou else sem_mudanca + 1
                 if sem_mudanca >= 4:
@@ -759,33 +1023,50 @@ def _loop_objetivo(objetivo):
         except Exception:
             ja_abertos = []
         passo += 1
+        aviso_marca = ("A captura tem um círculo vermelho: é onde você clicou no passo anterior (confira se acertou o elemento).\n" if marca else "")
+        if sem_mudanca >= 2:
+            aviso_marca += (f"ATENÇÃO: as últimas {sem_mudanca} ações não mudaram nada na tela. NÃO repita; mude de estratégia "
+                            "(outro ponto do elemento, outro elemento, focar_janela, uma tecla).\n")
+        if focos_seguidos >= 1:
+            aviso_marca += (f"ATENÇÃO: você já trocou de janela {focos_seguidos} vez(es) seguida(s) sem fazer nada nelas. Agora faça a próxima "
+                            "ação ÚTIL na janela que está vendo (clicar, rolar, digitar, anotar); só troque de novo se ela for mesmo a errada.\n")
         prompt = (
             f"OBJETIVO: {objetivo}\n"
             f"Passo {passo} (máximo {OBJETIVO_MAX_PASSOS}).\n"
+            f"{aviso_marca}"
             f"Você está vendo a TELA {tela_obj} (de {n_telas}).\n"
             f"Janelas abertas agora (da mais à frente para a mais ao fundo):\n{janelas_txt}\n"
             f"Programas que abrir_programa conhece: {programas}\n"
             f"Desses, JÁ TÊM JANELA ABERTA agora (use focar_janela, não abrir_programa): {', '.join(ja_abertos) or 'nenhum'}\n"
+            f"SUAS ANOTAÇÕES (fatos lidos na tela em passos anteriores; continuam valendo):\n{_texto_notas(anotacoes) or '(nenhuma ainda)'}\n"
+            f"RESTRIÇÕES DO DONO (ações negadas: não repita nem insista):\n{_texto_notas(restricoes) or '(nenhuma)'}\n"
             "Ações já feitas (a última é a mais recente):\n"
             + ("\n".join(historico[-10:]) or "(nenhuma ainda)")
             + "\n\nOlhe a captura atual e responda com a próxima ação."
         )
+        forte = passo > forte_off_ate and _precisa_modelo_forte(sem_mudanca, falhas_acao, falhas_ia, assinaturas, focos_seguidos)
         texto, origem = descrever_imagem_gemini(
-            _para_jpeg(img, largura_max=1600), prompt, max_tokens=2500,
-            prompt_sistema=PROMPT_SISTEMA_OBJETIVO, modelos=MODELOS_OBJETIVO,
-            timeout=40, thinking="low", json_resposta=True,
+            _jpeg_ia(_com_marca(img, geo, marca)), prompt, max_tokens=2500,
+            prompt_sistema=PROMPT_SISTEMA_OBJETIVO,
+            modelos=(MODELOS_OBJETIVO_FORTE + MODELOS_OBJETIVO) if forte else MODELOS_OBJETIVO,
+            timeout=OBJETIVO_TIMEOUT_IA_FORTE if forte else OBJETIVO_TIMEOUT_IA,
+            thinking=OBJETIVO_THINKING_FORTE if forte else "low", json_resposta=True, media_resolution="HIGH",
         )
+        forte_ok = forte and any(m in str(origem or "") for m in MODELOS_OBJETIVO_FORTE)
+        if forte and not forte_ok:
+            forte_off_ate = passo + OBJETIVO_PASSOS_SEM_FORTE      # o forte falhou (timeout/erro): não insiste nos próximos passos
+            print(f"[Objetivo] modelo forte indisponível: desligado pelos próximos {OBJETIVO_PASSOS_SEM_FORTE} passos")
         if parar.is_set():
             continue                                   # o topo do laço avisa o cancelamento
         d = _extrair_json(texto) if texto else None
         acao = str((d or {}).get("acao", "")).strip().lower()
         if acao not in _ACOES_OBJETIVO:
             falhas_ia += 1
-            print(f"[Objetivo] resposta inválida do Gemini ({falhas_ia}/3): {str(texto)[:150]}")
-            if falhas_ia >= 3:
-                _fim(False, "o Gemini não respondeu direito 3 vezes seguidas.")
+            print(f"[Objetivo] resposta inválida do Gemini ({falhas_ia}/{OBJETIVO_MAX_FALHAS_IA}): {str(texto)[:150]}")
+            if falhas_ia >= OBJETIVO_MAX_FALHAS_IA:
+                _fim(False, f"o Gemini não respondeu direito {OBJETIVO_MAX_FALHAS_IA} vezes seguidas.")
                 return
-            parar.wait(2)
+            parar.wait(min(4 * falhas_ia, 15))      # backoff: 4s, 8s, 12s, 15s...
             continue
         falhas_ia = 0
 
@@ -793,31 +1074,77 @@ def _loop_objetivo(objetivo):
         txt = str(d.get("texto") or "").strip()
         box = d.get("box_2d")
         detalhe = alvo or txt
-        print(f"[Objetivo] passo {passo} via {origem}: {acao} {detalhe} | {d.get('pensamento', '')}")
+        print(f"[Objetivo] passo {passo} via {origem}{' [forte]' if forte_ok else (' [forte falhou]' if forte else '')}: {acao} {detalhe} | {d.get('pensamento', '')}")
+        for nova in _registrar_anotacao(anotacoes, d.get("anotar")):
+            print(f"[Objetivo] anotação: {nova}")
 
         if acao == "concluir":
-            _fim(True, str(d.get("resumo") or "feito."))
-            return
+            resumo = str(d.get("resumo") or "feito.")
+            evidencia = str(d.get("evidencia") or "").strip()
+            recusa = None
+            if len(evidencia) < 8:
+                recusa = 'faltou a evidência visível na captura (campo "evidencia")'
+            else:
+                _avisar("🔎 Conferindo se o objetivo foi mesmo cumprido...", bips=0)
+                cumprido, motivo_v = _verificar_conclusao(objetivo, img, janelas_txt, historico, resumo, evidencia,
+                                                     anotacoes, passo > forte_off_ate)
+                if cumprido is False:
+                    recusa = f"o verificador discordou: {motivo_v or 'sem prova na captura'}"
+                elif cumprido is None:
+                    resumo += " (não consegui conferir com o verificador)"
+            if recusa is None:
+                _fim(True, resumo)
+                return
+            recusas_conclusao += 1
+            print(f"[Objetivo] concluir recusado ({recusas_conclusao}/{OBJETIVO_MAX_RECUSAS_CONCLUSAO}): {recusa}")
+            if recusas_conclusao >= OBJETIVO_MAX_RECUSAS_CONCLUSAO:
+                _fim(False, f"disse que terminou {recusas_conclusao} vezes, mas não consegui comprovar ({recusa}).")
+                return
+            historico.append(f"{passo}. concluir → RECUSADO: {recusa}. O objetivo ainda NÃO está cumprido: continue, "
+                             "ou use falhar se for impossível")
+            continue
         if acao == "falhar":
             _fim(False, str(d.get("resumo") or "não consegui."))
             return
 
         assinaturas.append((acao, detalhe.lower()))
-        if len(assinaturas) >= 3 and assinaturas[-1] == assinaturas[-2] == assinaturas[-3] and acao != "esperar":
+        if len(assinaturas) >= 3 and assinaturas[-1] == assinaturas[-2] == assinaturas[-3] and acao != "esperar" and acao not in _ACOES_JOGO:
             _fim(False, f"fiquei repetindo «{acao} {detalhe}» sem progresso.")
             return
 
         descricao = f"{acao.replace('_', ' ')} {detalhe}".strip()
+        if acao == "digitar" and _como_bool(d.get("enter")):
+            descricao += f" «{txt[:80]}» + enter"          # quem autoriza precisa ver o texto que vai ser enviado
+        if acao in _ACOES_JOGO:
+            descricao = _descricao_jogo(acao, d, txt)
         _avisar(f"🎯 **Passo {passo}:** {descricao}", bips=0)
 
         if OBJETIVO_PEDIR_AUTORIZACAO and (d.get("sensivel") is True or _SENSIVEL.search(f"{alvo} {txt}")):
             if not _autorizar_acao(descricao, png, box):
+                restricao = f"{descricao} (contexto: {str(d.get('pensamento') or '')[:140]})"
+                if restricao not in restricoes:
+                    restricoes.append(restricao)
+                    del restricoes[:-15]
                 historico.append(f"{passo}. {descricao} → NEGADO pelo dono (não faça isso; escolha outro caminho ou falhe)")
                 continue
 
         resultado = "ok"
+        marca_nova = None
+        enviou = False
         try:
-            if acao in ("clicar", "duplo_clique", "clique_direito", "rolar"):
+            if acao == "arrastar":
+                box_d = d.get("box_destino")
+                if not (box and box_d):
+                    raise ValueError("faltou box_2d ou box_destino")
+                y0, x0, y1, x1 = [max(0.0, min(1000.0, float(v))) for v in box]
+                ay0, ax0, ay1, ax1 = [max(0.0, min(1000.0, float(v))) for v in box_d]
+                sx = geo["left"] + int((x0 + x1) / 2000 * W)
+                sy = geo["top"] + int((y0 + y1) / 2000 * H)
+                ex = geo["left"] + int((ax0 + ax1) / 2000 * W)
+                ey = geo["top"] + int((ay0 + ay1) / 2000 * H)
+                _arrastar(sis, sx, sy, ex, ey)
+                marca_nova = (ex, ey)
+            elif acao in ("clicar", "duplo_clique", "clique_direito", "rolar"):
                 if box:
                     y0, x0, y1, x1 = [max(0.0, min(1000.0, float(v))) for v in box]
                     cx = geo["left"] + int((x0 + x1) / 2000 * W)
@@ -831,24 +1158,67 @@ def _loop_objetivo(objetivo):
                 else:
                     sis.mouse_clicar(cx, cy, "direito" if acao == "clique_direito" else "esquerdo",
                                      duplo=(acao == "duplo_clique"))
-                ultima_pos = (cx, cy)
+                if acao != "rolar":
+                    marca_nova = (cx, cy)
             elif acao == "digitar":
                 if not txt:
                     raise ValueError("faltou o texto")
+                if not foco_ok or bloq_digitar:
+                    raise ValueError("digitar recusado: nenhum campo de texto está com foco. Clique primeiro NO campo "
+                                     "(confira o círculo vermelho na captura) e só então digite")
+                limpar = d.get("limpar")
+                if isinstance(limpar, str):
+                    limpar = limpar.strip().lower() in ("true", "sim", "1")
+                if limpar is None:
+                    limpar = anterior[0] in ("clicar", "duplo_clique") and bool(_CAMPO_TEXTO.search(anterior[1]))
+                if limpar:
+                    sis.teclado_combinacao("ctrl+a")        # seleciona o texto antigo: o novo vai substituir, não misturar
+                    time.sleep(0.15)
                 sis.teclado_digitar(txt[:300])
-                resultado = f"ok (janela em foco: «{sis.titulo_janela_foco()[:50]}»)"
+                quer_enter = _como_bool(d.get("enter"))
+                if quer_enter:
+                    time.sleep(OBJETIVO_PAUSA_ENTER)
+                    enviou = bool(sis.teclado_combinacao("enter"))
+                resultado = (f"ok{' (limpei o campo antes)' if limpar else ''} "
+                             f"(janela em foco: «{sis.titulo_janela_foco()[:50]}»)"
+                             + (" e apertei enter" if enviou else (" MAS o enter falhou" if quer_enter else "")))
             elif acao == "tecla":
                 if not sis.teclado_combinacao(txt):
                     raise ValueError(f"tecla não reconhecida: {txt}")
                 resultado = f"ok (janela em foco: «{sis.titulo_janela_foco()[:50]}»)"
+            elif acao == "segurar_tecla":
+                if not txt:
+                    raise ValueError('faltou a tecla em "texto" (ex.: w, shift+w, space)')
+                seg = _segundos_segurar(d)
+                if not sis.teclado_segurar(txt, seg, parar, scancode=OBJETIVO_TECLADO_SCANCODE):
+                    raise ValueError(f"tecla não reconhecida: {txt}")
+                resultado = f"ok (segurei {txt} por {seg:g}s e soltei; janela em foco: «{sis.titulo_janela_foco()[:50]}»)"
+            elif acao == "segurar_botao":
+                b = txt.lower()
+                botao = "direito" if b.startswith(("dir", "right")) else "esquerdo" if b.startswith(("esq", "left")) else None
+                if botao is None:
+                    raise ValueError('botão inválido em "texto": use esquerdo ou direito')
+                seg = _segundos_segurar(d)
+                sis.mouse_segurar(botao, seg, parar)
+                resultado = f"ok (segurei o botão {botao} por {seg:g}s e soltei; janela em foco: «{sis.titulo_janela_foco()[:50]}»)"
+            elif acao == "olhar":
+                dx, dy = _deltas_olhar(d)
+                if not (dx or dy):
+                    raise ValueError('faltou o movimento: use "dx" (direita +) e/ou "dy" (baixo +), em pixels do mouse')
+                sis.mouse_olhar(dx, dy)
+                resultado = f"ok (mouse movido dx={dx} dy={dy}; confira na captura quanto a câmera girou)"
             elif acao in _ACOES_JANELA:
                 if not txt:
                     raise ValueError("faltou o trecho do título da janela em \"texto\"")
-                ok_j, msg_j, tela_final = sis.acao_janela(txt, _ACOES_JANELA[acao], d.get("tela"))
-                resultado = msg_j if ok_j else f"FALHOU: {msg_j}"
-                if tela_final and acao != "minimizar_janela":
-                    tela_obj = tela_final                  # passa a ver a tela onde a janela ficou
-                ultima_pos = None                          # o mouse não se mexeu; evita falso "você mexeu"
+                if acao == "focar_janela" and focos_seguidos >= OBJETIVO_MAX_FOCOS_SEGUIDOS:
+                    resultado = (f"FALHOU: você já trocou de janela {focos_seguidos} vezes seguidas sem fazer nada nelas; não troque de novo. "
+                                 "Faça a próxima ação ÚTIL na janela que está vendo (clicar, rolar, digitar, anotar) ou, se ela não é a "
+                                 "certa, abra o que precisa com abrir_programa / abrir_link")
+                else:
+                    ok_j, msg_j, tela_final = sis.acao_janela(txt, _ACOES_JANELA[acao], d.get("tela"))
+                    resultado = msg_j if ok_j else f"FALHOU: {msg_j}"
+                    if tela_final and acao != "minimizar_janela":
+                        tela_obj = tela_final              # passa a ver a tela onde a janela ficou
             elif acao == "abrir_programa":
                 chave = (acao, txt.strip().lower())
                 nome_prog, janela_prog = _programa_ja_aberto(sis, txt)
@@ -858,7 +1228,6 @@ def _loop_objetivo(objetivo):
                     agora = next((x for x in sis.listar_janelas() if x["hwnd"] == janela_prog["hwnd"]), None)
                     if agora and agora["tela"]:
                         tela_obj = agora["tela"]
-                    ultima_pos = None
                     resultado = (f"NÃO ABRI DE NOVO: «{janela_prog['titulo'][:50]}» já estava aberto "
                                  f"(tela {agora['tela'] if agora else '?'}); "
                                  + ("coloquei em foco. Use essa janela." if ok_f else "tentei focar mas não ficou em foco; use focar_janela."))
@@ -891,9 +1260,29 @@ def _loop_objetivo(objetivo):
             resultado = f"FALHOU: {e}"
 
         historico.append(f"{passo}. {descricao} → {resultado}")
+        falhas_acao = falhas_acao + 1 if resultado.startswith("FALHOU") else 0
+        if acao == "focar_janela":
+            if not resultado.startswith("FALHOU"):
+                focos_seguidos += 1          # recusada/falha não conta: o contador só zera quando ele faz outra coisa
+        elif acao != "esperar":
+            focos_seguidos = 0
         if acao != "esperar" and not resultado.startswith("FALHOU"):
-            parar.wait(OBJETIVO_PAUSA)
+            so_digitou = acao == "digitar" and not enviou     # nada foi enviado: a tela quase não muda, não precisa esperar
+            em_jogo = acao in _ACOES_JOGO                      # num jogo a tela nunca "estabiliza": espera só um instante
+            parar.wait(0.3 if (so_digitou or em_jogo) else OBJETIVO_PAUSA)
+            if acao in _ACOES_QUE_MEXEM:
+                _esperar_tela_estavel(tela_obj, parar, OBJETIVO_ESTAVEL_JOGO if em_jogo
+                                      else (OBJETIVO_ESTAVEL_DIGITAR if so_digitou else None))   # só olha de novo depois que a tela reagiu
+        if not resultado.startswith("FALHOU"):
+            if acao in ("clicar", "duplo_clique"):
+                foco_ok, bloq_digitar = True, False
+            elif acao == "tecla":
+                foco_ok = True
+            elif acao in _ACOES_JANELA or acao in ("abrir_programa", "abrir_link", "clique_direito", "arrastar"):
+                foco_ok = False
         ultima_acao = (mini, acao in _ACOES_QUE_MEXEM)
+        marca = marca_nova
+        anterior = (acao, detalhe.lower())
 
 
 def _thread_objetivo(objetivo):
@@ -929,7 +1318,7 @@ def acao_iniciar_objetivo(objetivo):
 
     threading.Thread(target=_thread_objetivo, args=(objetivo,), daemon=True).start()
     return (f"🎯 **Objetivo aceito:** {objetivo}\n"
-            f"Vou olhando a tela e agindo. Não mexa no mouse. Para cancelar: Ctrl+End ou \"para o objetivo\".")
+            f"Vou olhando a tela e agindo. Para cancelar: Ctrl+End ou \"para o objetivo\".")
 
 
 def acao_parar_objetivo():
