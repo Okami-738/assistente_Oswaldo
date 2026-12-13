@@ -25,6 +25,15 @@ estado.PERMISSOES_LUZ = carregar_permissoes_luz()
 from acoes.cerebro import responder_ia
 
 
+def _ler_em_voz_alta(texto):
+    """Se a leitura em voz alta estiver ligada (Ctrl+F8 / !falar), lê a mensagem que acabei de mandar para o dono."""
+    try:
+        from voz import tts_falar
+        tts_falar(texto)
+    except Exception as e:
+        print(f"[ERRO Voz] {e}")
+
+
 async def _enviar_pv_async(mensagem):
     for _ in range(20):
         if estado.BOT_CLIENT and estado.BOT_CLIENT.is_ready():
@@ -36,6 +45,7 @@ async def _enviar_pv_async(mensagem):
             estado.MEU_USER_CACHE = await estado.BOT_CLIENT.fetch_user(MEU_USUARIO_ID)
         await estado.MEU_USER_CACHE.send(mensagem)
         print(f"[PV] Enviado: {mensagem}")
+        _ler_em_voz_alta(mensagem)
     except Exception as e:
         print(f"[ERRO PV]: {e}")
 
@@ -107,6 +117,8 @@ def registrar_resposta_contato(user_id, origem, conteudo="", anexos=None, nome_c
 
 async def _enviar_e_registrar_contato(canal, user_id, texto, anexos=None):
     await canal.send(texto)
+    if user_id == MEU_USUARIO_ID:
+        _ler_em_voz_alta(texto)
     await asyncio.to_thread(
         registrar_resposta_contato,
         user_id,
@@ -114,6 +126,23 @@ async def _enviar_e_registrar_contato(canal, user_id, texto, anexos=None):
         texto,
         anexos,
     )
+
+
+async def _atender_noticias(canal, user_id, pedido):
+    """Responde ao pedido de notícias. A busca e o resumo levam alguns segundos, então rodam fora do loop do bot."""
+    from acoes.ia_utils import noticias_gerar_partes
+    tipo, temas = pedido
+    if tipo == "recusar":
+        await _enviar_e_registrar_contato(canal, user_id, "Beleza! Se quiser depois, é só pedir `notícias`.")
+        return
+    await _enviar_e_registrar_contato(canal, user_id, "🔎 Buscando as notícias...")
+    try:
+        async with canal.typing():
+            partes = await asyncio.to_thread(noticias_gerar_partes, temas)
+    except Exception as e:
+        partes = [f"⚠️ Não consegui buscar as notícias agora: {e}"]
+    for parte in partes:
+        await _enviar_e_registrar_contato(canal, user_id, parte)
 
 
 async def limpar_pv_usuario(user_id=MEU_USUARIO_ID, limite=100, ignorar_id=None):
@@ -350,6 +379,13 @@ def iniciar_bot_discord():
                 )
                 return
 
+            if eh_dono:
+                from acoes.ia_utils import noticias_interpretar
+                pedido_noticias = noticias_interpretar(pergunta, mensagem_privada=(message.guild is None))
+                if pedido_noticias:
+                    await _atender_noticias(message.channel, message.author.id, pedido_noticias)
+                    return
+
             nome_pessoa = "Okami / Gustavo" if eh_dono else nome_contato
             sessao = f"discord:{message.channel.id}:{message.author.id}"
 
@@ -493,6 +529,26 @@ def iniciar_bot_discord():
             houve, texto = await asyncio.to_thread(estado.responder_autorizacao, aceitou)
             if houve and texto:
                 await message.channel.send(texto)
+            return
+
+        # leitura em voz alta das mensagens do Oswaldo: `!falar` alterna (também aceita on/off); Ctrl+F8 no PC faz o mesmo
+        m_falar = re.match(r"^!falar(?:\s+(on|off|ligar|desligar|ativar|desativar))?$", comando)
+        if m_falar:
+            from voz import tts_comando_falar
+            await message.channel.send(tts_comando_falar(m_falar.group(1)))
+            return
+
+        # consumo do Gemini hoje, por chave e modelo, e quando a cota zera
+        if comando == "!uso":
+            from acoes import gemini_chaves
+            await message.channel.send(gemini_chaves.resumo_uso())
+            return
+
+        # notícias do dia: `notícias`, `notícias jogos`...; "sim"/"não" respondem à oferta da manhã (só no privado)
+        from acoes.ia_utils import noticias_interpretar
+        pedido_noticias = noticias_interpretar(message.content, mensagem_privada=(message.guild is None))
+        if pedido_noticias:
+            await _atender_noticias(message.channel, message.author.id, pedido_noticias)
             return
 
         

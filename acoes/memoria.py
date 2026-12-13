@@ -637,7 +637,10 @@ def _chamar_extracao(entrada):
             "responseSchema": ESQUEMA,
         },
     }
-    for idx, chave, modelo in gemini_chaves.combinacoes(_CHAVES_GEMINI, MODELOS_MEMORIA):
+    combos = gemini_chaves.combinacoes(_CHAVES_GEMINI, MODELOS_MEMORIA)
+    for i, (idx, chave, modelo) in enumerate(combos):
+        if gemini_chaves.pular_por_pausa(modelo, combos[i + 1:]):
+            continue                     # esse modelo deu timeout há pouco: vai para o próximo modelo em vez de gastar outro timeout na outra chave dele
         try:
             resp = requests.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent",
@@ -658,6 +661,8 @@ def _chamar_extracao(entrada):
                     gemini_chaves.marcar_esgotado(idx, modelo)
                 else:
                     gemini_chaves.marcar_cooldown(idx, modelo)
+            elif isinstance(e, requests.exceptions.Timeout):
+                gemini_chaves.pausar_modelo(modelo)          # servidor do modelo lento: tira ele do rodízio por uns minutos
             elif status in (500, 502, 503, 504):
                 gemini_chaves.marcar_cooldown(idx, modelo, 15)
             print(f"[AVISO Memória Gemini ({modelo}, chave {idx + 1})]: {e}")

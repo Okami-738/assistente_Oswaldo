@@ -2,12 +2,16 @@ import re
 import ast
 import operator
 import threading
+import json
+import os
+import queue
+import subprocess
 import asyncio
 import numpy as np
 import sounddevice as sd
 import speech_recognition as sr
 
-from config import MEU_USUARIO_ID, carregar_agenda
+from config import MEU_USUARIO_ID, PASTA_CONFIG, carregar_agenda
 import estado
 from discord_bot import enviar_pv
 from lembretes import processar_lembrete
@@ -153,8 +157,8 @@ def gravar_ate_silencio(taxa_amostragem=16000, silencio_fim=1.2, timeout_inicio=
     return np.concatenate(blocos, axis=0)
 
 
-def processar_comando_voz(texto, ia_por_padrao=False):
-    """Interpreta um comando já transcrito (voz local ou celular) e executa."""
+def processar_comando_voz(texto):
+    """Interpreta um comando já transcrito pela voz e executa."""
     estado.CONTATOS, estado.CIDADES_CONTATOS = carregar_agenda()
     from acoes.casa import acao_controlar_luz
 
@@ -392,14 +396,6 @@ def processar_comando_voz(texto, ia_por_padrao=False):
             ).start()
             return
 
-        if ia_por_padrao and estado.IA_ATIVA:
-            print("    -> Sem comando direto; encaminhando para IA...")
-            threading.Thread(
-                target=lambda: enviar_pv(responder_ia(texto, sessao="voz")),
-                daemon=True
-            ).start()
-            return
-
         tocar_bip(300, 0.25)
         print(f"    -> [AVISO] Comando ignorado: '{texto}'")
 
@@ -433,3 +429,202 @@ def ouvir_e_processar():
         print("[ERRO] Não entendi o áudio.")
     except Exception as e:
         print(f"[ERRO]: {e}")
+
+
+# =====================================================================================================================
+# Leitura em voz alta do que o Oswaldo manda para o dono (Ctrl+F8 / !falar)
+#
+# Usa a voz SAPI do próprio Windows (System.Speech, via PowerShell): sem internet, sem pip e sem chave. Precisa de uma voz
+# em português do Brasil instalada (Configurações > Hora e idioma > Fala; no Windows em português costuma vir a "Maria").
+# Liga e desliga com Ctrl+F8 (main.pyw) ou `!falar` no Discord, e o estado fica salvo em config/voz_saida.json.
+# =====================================================================================================================
+
+
+TTS_ARQUIVO_ESTADO = os.path.join(PASTA_CONFIG, "voz_saida.json")
+TTS_VOZ = ""              # nome exato de uma voz instalada (ex.: "Microsoft Maria Desktop"); vazio = procura uma pt-BR
+TTS_VELOCIDADE = 1        # -10 (lento) a 10 (rápido)
+TTS_VOLUME = 100          # 0 a 100
+TTS_MAX_CHARS = 700       # mensagens maiores são lidas só até aqui (no fim de uma frase); o resto fica no chat
+TTS_FILA_MAX = 5          # se acumular mais que isso, as mais antigas são descartadas (não fica lendo coisa velha)
+# mensagens que NÃO são lidas: andamento do objetivo (uma por passo seria insuportável), avisos de status e eco do próprio liga/desliga
+TTS_IGNORAR = [
+    r"^\s*✅ \*\*Oswaldo iniciado",
+    r"^\s*🎯 \*\*Passo",
+    r"^\s*🔎 ",
+    r"^\s*🔊 Leitura em voz alta",
+    r"^\s*🔇 Leitura em voz alta",
+]
+
+_tts_lock = threading.RLock()
+_tts_fila = queue.Queue()
+_tts_geracao = 0              # sobe a cada parar(): o que estava na fila com número antigo é descartado
+_tts_proc = None
+_tts_ativo = None             # None = ainda não leu o arquivo
+_tts_trabalhador = None
+
+_TTS_SCRIPT_PS = (
+    "Add-Type -AssemblyName System.Speech; "
+    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+    "try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::NotSet, [System.Speech.Synthesis.VoiceAge]::NotSet, 0, "
+    "[System.Globalization.CultureInfo]::GetCultureInfo('pt-BR')) } catch {}; "
+    "if ($env:OSWALDO_TTS_VOZ) { try { $s.SelectVoice($env:OSWALDO_TTS_VOZ) } catch {} }; "
+    "$s.Rate = [int]$env:OSWALDO_TTS_RATE; $s.Volume = [int]$env:OSWALDO_TTS_VOL; "
+    "$s.Speak($env:OSWALDO_TTS_TEXTO)"
+)
+
+_TTS_RE_BLOCO = re.compile(r"```.*?```", re.DOTALL)
+_TTS_RE_URL = re.compile(r"<?https?://\S+>?")
+_TTS_RE_MENCAO = re.compile(r"<[@#!&][^>]*>|<a?:\w+:\d+>")        # menções e emojis personalizados do Discord
+_TTS_RE_EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
+_TTS_RE_MARCAS = re.compile(r"[*_~`>|]+")
+_TTS_RE_FIM_FRASE = re.compile(r"[.!?:;,]$")
+
+
+# ---------------------------------------------------------------- estado ligado/desligado
+def tts_ativo():
+    global _tts_ativo
+    with _tts_lock:
+        if _tts_ativo is None:
+            try:
+                with open(TTS_ARQUIVO_ESTADO, "r", encoding="utf-8") as f:
+                    _tts_ativo = bool(json.load(f).get("ativo", False))
+            except Exception:
+                _tts_ativo = False
+        return _tts_ativo
+
+
+def tts_definir(ativo):
+    """Liga/desliga e guarda a escolha. Desligar corta na hora o que está sendo lido."""
+    global _tts_ativo
+    with _tts_lock:
+        _tts_ativo = bool(ativo)
+        try:
+            os.makedirs(os.path.dirname(TTS_ARQUIVO_ESTADO), exist_ok=True)
+            with open(TTS_ARQUIVO_ESTADO, "w", encoding="utf-8") as f:
+                json.dump({"ativo": _tts_ativo}, f)
+        except Exception as e:
+            print(f"[AVISO Voz] não consegui salvar o estado: {e}")
+    if not ativo:
+        tts_parar()
+    return bool(ativo)
+
+
+def tts_alternar():
+    return tts_definir(not tts_ativo())
+
+
+def tts_comando_falar(argumento=None):
+    """Texto de resposta do `!falar` (sem argumento alterna; aceita on/off, ligar/desligar, ativar/desativar)."""
+    arg = (argumento or "").strip().lower()
+    if arg in ("on", "ligar", "ativar"):
+        ligou = tts_definir(True)
+    elif arg in ("off", "desligar", "desativar"):
+        ligou = tts_definir(False)
+    else:
+        ligou = tts_alternar()
+    if ligou:
+        tts_falar("Leitura em voz alta ligada.", forcar=True)
+        return "🔊 Leitura em voz alta **ligada**. Para desligar: `!falar` ou Ctrl+F8."
+    return "🔇 Leitura em voz alta **desligada**."
+
+
+# ---------------------------------------------------------------- texto
+def tts_preparar(texto):
+    """Texto de chat -> texto para falar (sem markdown, links, menções nem emojis). '' se não é para ler."""
+    texto = str(texto or "")
+    if any(re.search(p, texto) for p in TTS_IGNORAR):
+        return ""
+    texto = _TTS_RE_BLOCO.sub(" ", texto)
+    texto = _TTS_RE_URL.sub(" ", texto)
+    texto = _TTS_RE_MENCAO.sub(" ", texto)
+    texto = _TTS_RE_EMOJI.sub("", texto)
+    texto = texto.replace("—", ", ").replace("·", ", ").replace("•", " ")
+    linhas = []
+    for linha in texto.splitlines():
+        linha = re.sub(r"^\s*#+\s*", "", linha)
+        linha = re.sub(r"^\s*[-*]\s+", "", linha)
+        linha = _TTS_RE_MARCAS.sub("", linha)
+        linha = re.sub(r"\s+", " ", linha).strip(" ,")
+        if linha:
+            linhas.append(linha)
+    falado = ""
+    for linha in linhas:
+        falado += linha if not falado else (" " if _TTS_RE_FIM_FRASE.search(falado) else ". ") + linha
+    falado = re.sub(r"\s+([,.;:!?])", r"\1", re.sub(r"\s+", " ", falado)).strip()     # sem espaço antes da pontuação
+    if sum(c.isalnum() for c in falado) < 2:
+        return ""
+    if len(falado) > TTS_MAX_CHARS:
+        corte = falado[:TTS_MAX_CHARS]
+        fim = max(corte.rfind(". "), corte.rfind("! "), corte.rfind("? "))
+        corte = corte[:fim + 1] if fim > TTS_MAX_CHARS // 3 else corte.rsplit(" ", 1)[0]
+        falado = corte.rstrip(" ,;:") + ". O resto está no chat."
+    return falado
+
+
+# ---------------------------------------------------------------- fala
+def _tts_falar_agora(texto, geracao=None):
+    """Fala `texto` e só volta quando termina (ou quando parar() mata o processo)."""
+    global _tts_proc
+    env = dict(os.environ, OSWALDO_TTS_TEXTO=texto, OSWALDO_TTS_VOZ=TTS_VOZ,
+               OSWALDO_TTS_RATE=str(int(TTS_VELOCIDADE)), OSWALDO_TTS_VOL=str(int(TTS_VOLUME)))
+    flags = 0x08000000 if os.name == "nt" else 0            # CREATE_NO_WINDOW
+    with _tts_lock:
+        if geracao is not None and geracao != _tts_geracao:
+            return                                          # parar() foi chamado entre pegar da fila e começar
+        proc = subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _TTS_SCRIPT_PS],
+            env=env, creationflags=flags, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _tts_proc = proc
+    proc.wait()
+    with _tts_lock:
+        if _tts_proc is proc:
+            _tts_proc = None
+
+
+def _tts_loop_trabalhador():
+    while True:
+        geracao, texto, forcar = _tts_fila.get()
+        if geracao != _tts_geracao or not (forcar or tts_ativo()):
+            continue
+        try:
+            _tts_falar_agora(texto, geracao)
+        except Exception as e:
+            print(f"[ERRO Voz] {e}")
+
+
+def tts_falar(texto, forcar=False):
+    """Põe `texto` na fila de leitura. Só fala se a leitura estiver ligada (ou forcar=True). Devolve True se enfileirou."""
+    global _tts_trabalhador
+    if not (forcar or tts_ativo()):
+        return False
+    falado = tts_preparar(texto)
+    if not falado:
+        return False
+    with _tts_lock:
+        while _tts_fila.qsize() >= TTS_FILA_MAX:
+            try:
+                _tts_fila.get_nowait()
+            except queue.Empty:
+                break
+        _tts_fila.put((_tts_geracao, falado, forcar))
+        if _tts_trabalhador is None or not _tts_trabalhador.is_alive():
+            _tts_trabalhador = threading.Thread(target=_tts_loop_trabalhador, daemon=True)
+            _tts_trabalhador.start()
+    return True
+
+
+def tts_parar():
+    """Corta o que está sendo lido e esvazia a fila (não desliga a leitura)."""
+    global _tts_geracao
+    with _tts_lock:
+        _tts_geracao += 1
+        while True:
+            try:
+                _tts_fila.get_nowait()
+            except queue.Empty:
+                break
+        if _tts_proc is not None and _tts_proc.poll() is None:
+            try:
+                _tts_proc.kill()
+            except Exception:
+                pass

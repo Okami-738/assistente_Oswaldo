@@ -6,7 +6,7 @@ from ctypes import wintypes
 
 from lembretes import loop_verificador_json
 from discord_bot import iniciar_bot_discord
-from voz import tocar_bip, ouvir_e_processar
+from voz import tocar_bip, ouvir_e_processar, tts_alternar, tts_falar, tts_parar
 
 
 def atalho_luz():
@@ -33,6 +33,28 @@ def atalho_autorizacao(aceitou):
         enviar_pv(texto)
 
 
+def atalho_voz_saida():
+    """Ctrl+F8: liga/desliga a leitura em voz alta das mensagens do Oswaldo."""
+    from discord_bot import enviar_pv
+    ligou = tts_alternar()
+    print(f"[Atalho Voz] leitura em voz alta {'ligada' if ligou else 'desligada'}")
+    if ligou:
+        tocar_bip(900, 0.1)
+        tts_falar("Leitura em voz alta ligada.", forcar=True)
+        enviar_pv("🔊 Leitura em voz alta **ligada**. Para desligar: Ctrl+F8 ou `!falar`.")
+    else:
+        tocar_bip(500, 0.1)
+        enviar_pv("🔇 Leitura em voz alta **desligada**.")
+
+
+def parar_leitura():
+    """Corta a fala em andamento (para o microfone não ouvir o próprio Oswaldo quando você chama por voz)."""
+    try:
+        tts_parar()
+    except Exception as e:
+        print(f"[ERRO Voz] {e}")
+
+
 def iniciar():
     mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "OswaldoAssistenteUnicoMutex")
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
@@ -54,6 +76,7 @@ def iniciar():
         (3, MOD_CTRL, 0x67, "Ctrl+Numpad 7"),                           # Luz quarto
         (4, MOD_CTRL, 0x21, "Ctrl+Page Up"),                            # Autorizar (Sim)
         (5, MOD_CTRL, 0x22, "Ctrl+Page Down"),                          # Recusar (Não)
+        (6, MOD_CTRL, 0x77, "Ctrl+F8"),                                 # Leitura em voz alta (liga/desliga)
     ]
 
     for hotkey_id, mods, vk, nome in atalhos:
@@ -68,11 +91,18 @@ def iniciar():
     from acoes.sistema import loop_vigia_temperatura
     threading.Thread(target=loop_vigia_temperatura, daemon=True).start()
 
+    from acoes.agenda_objetivos import loop_agendador_objetivos
+    threading.Thread(target=loop_agendador_objetivos, daemon=True).start()   # objetivos agendados
+
+    from acoes.ia_utils import loop_oferta_noticias
+    threading.Thread(target=loop_oferta_noticias, daemon=True).start()       # oferta das notícias na 1ª vez do dia
+
     msg = wintypes.MSG()
     WM_HOTKEY = 0x0312
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
         if msg.message == WM_HOTKEY:
             if msg.wParam in (1, 2):
+                parar_leitura()
                 threading.Thread(target=ouvir_e_processar, daemon=True).start()
             elif msg.wParam == 3:
                 threading.Thread(target=atalho_luz, daemon=True).start()
@@ -80,6 +110,8 @@ def iniciar():
                 threading.Thread(target=atalho_autorizacao, args=(True,), daemon=True).start()
             elif msg.wParam == 5:
                 threading.Thread(target=atalho_autorizacao, args=(False,), daemon=True).start()
+            elif msg.wParam == 6:
+                threading.Thread(target=atalho_voz_saida, daemon=True).start()
         user32.TranslateMessage(ctypes.byref(msg))
         user32.DispatchMessageW(ctypes.byref(msg))
 

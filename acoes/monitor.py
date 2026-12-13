@@ -490,6 +490,8 @@ OBJETIVO_SEGURAR_MAX = 120           # segundos: teto de UMA ação de segurar t
 OBJETIVO_OLHAR_MAX = 3000            # pixels: teto de UM movimento relativo do mouse (olhar)
 OBJETIVO_TECLADO_SCANCODE = True     # segurar_tecla manda scancode (jogos com DirectInput/raw input ignoram tecla só com código virtual)
 OBJETIVO_ESTAVEL_JOGO = 0.5          # espera pela tela depois de segurar/olhar: num jogo a tela nunca "para", não adianta esperar
+OBJETIVO_DICAS_MAX = 10              # dicas do dono ("dica: ..." durante o objetivo) guardadas por objetivo
+OBJETIVO_APRENDER_RECEITAS = True    # quando um objetivo termina bem, guarda dicas reaproveitáveis (ver acoes/receitas.py)
 OBJETIVO_NOTA_MAX_ITENS = 30         # anotações do agente (fatos lidos na tela): máximo de itens guardados
 OBJETIVO_NOTA_MAX_CHARS = 3000       # ... e de caracteres no total (as mais antigas saem primeiro)
 OBJETIVO_NOTA_ITEM_MAX = 600         # tamanho máximo de uma anotação (cabe uma lista curta de nomes)
@@ -594,6 +596,10 @@ PROMPT_SISTEMA_OBJETIVO = (
     "a direita, \"dy\" positivo olha para baixo, em pixels do mouse). Com o mouse preso ao jogo NÃO use clicar/box_2d para mirar: use "
     "olhar e segurar_botao. A escala de olhar varia com a sensibilidade do jogo: gire pouco (ex.: dx 100), veja quanto girou na "
     "captura, ajuste e anote a calibração em \"anotar\".\n"
+    "- DICAS DO DONO: se aparecerem no prompt, o dono acabou de te orientar: siga-as, elas valem mais que as suas suposições e que "
+    "as RECEITAS. RECEITAS são dicas de objetivos anteriores que deram certo (onde ficam pastas e botões, como abrir um programa, "
+    "armadilhas): ajudam a achar o caminho, mas podem estar desatualizadas, então confira sempre com a captura; se contrariarem a "
+    "tela ou uma dica do dono, ignore-as.\n"
     "- Se a captura tem um círculo vermelho, ele marca onde você clicou no passo anterior (é só uma marca, não existe na tela). "
     "Se não está em cima do elemento que você queria, o clique errou: corrija o box_2d, sem repetir igual.\n"
     "- esperar: use quando algo estiver carregando; \"segundos\" de 1 a 20.\n"
@@ -607,7 +613,7 @@ PROMPT_SISTEMA_OBJETIVO = (
     "- Nunca invente elementos que não estão visíveis na captura nem na lista de janelas."
 )
 
-_objetivo = {"ativo": False, "texto": "", "parar": threading.Event()}
+_objetivo = {"ativo": False, "texto": "", "parar": threading.Event(), "dicas": []}
 _obj_lock = threading.Lock()
 
 
@@ -822,6 +828,52 @@ def _esperar_janela_nova(sis, antes, parar, limite):
     return []
 
 
+def _dicas_do_dono():
+    with _obj_lock:
+        return list(_objetivo.get("dicas", []))
+
+
+def _receitas_para(objetivo):
+    """Receitas de objetivos anteriores parecidos com este (lista de dicts). Nunca derruba o objetivo."""
+    try:
+        from acoes import receitas
+        achadas = receitas.buscar(objetivo)
+        if achadas:
+            receitas.registrar_uso([r["id"] for r in achadas])
+            print(f"[Objetivo] receitas usadas: {[r['id'] for r in achadas]}")
+        return achadas
+    except Exception as e:
+        print(f"[AVISO Receitas] {e}")
+        return []
+
+
+def _texto_receitas(achadas):
+    try:
+        from acoes import receitas
+        return receitas.texto_para_prompt(achadas)
+    except Exception:
+        return ""
+
+
+def _aprender_receita(objetivo, resumo, historico, dicas, ids_usadas):
+    """Objetivo concluído e verificado: em segundo plano, guarda dicas reaproveitáveis e avisa o dono do que aprendeu."""
+    if not OBJETIVO_APRENDER_RECEITAS:
+        return
+    historico = list(historico)
+
+    def _trabalho():
+        try:
+            from acoes import receitas
+            receitas.registrar_sucesso(ids_usadas)
+            msg = receitas.aprender(objetivo, resumo, historico, dicas)
+            if msg:
+                _avisar(msg, bips=0)
+        except Exception as e:
+            print(f"[AVISO Receitas] não consegui aprender com este objetivo: {e}")
+
+    threading.Thread(target=_trabalho, daemon=True).start()
+
+
 def _segundos_segurar(d):
     """Tempo de UMA ação de segurar tecla/botão: padrão 1s, entre 0.05s e OBJETIVO_SEGURAR_MAX."""
     try:
@@ -952,6 +1004,10 @@ def _loop_objetivo(objetivo):
     forte_off_ate = 0                # enquanto passo <= isto, o modelo forte está desligado (ele falhou há pouco)
     focos_seguidos = 0               # focar_janela seguidos sem nenhuma ação útil no meio (ver OBJETIVO_MAX_FOCOS_SEGUIDOS)
     print(f"[Objetivo] iniciado: {objetivo}")
+    receitas_usadas = _receitas_para(objetivo)      # dicas de objetivos parecidos que já deram certo
+    ids_receitas = [r["id"] for r in receitas_usadas]
+    receitas_txt = _texto_receitas(receitas_usadas)
+    dicas_logadas = set()
     marca = None                # onde o último clique caiu (desenhado em vermelho na captura seguinte)
     anterior = (None, "")      # (ação, alvo) do passo anterior
     foco_ok = False             # True depois de um clique/tecla: só então 'digitar' é aceito (senão o texto cai no vazio)
@@ -1027,6 +1083,13 @@ def _loop_objetivo(objetivo):
         if sem_mudanca >= 2:
             aviso_marca += (f"ATENÇÃO: as últimas {sem_mudanca} ações não mudaram nada na tela. NÃO repita; mude de estratégia "
                             "(outro ponto do elemento, outro elemento, focar_janela, uma tecla).\n")
+        dicas_dono = _dicas_do_dono()
+        for dica in dicas_dono:
+            if dica not in dicas_logadas:
+                dicas_logadas.add(dica)
+                print(f"[Objetivo] dica do dono: {dica}")
+        bloco_extra = (f"DICAS DO DONO (ele te orientou durante o objetivo; valem mais que as suas suposições e que as receitas):\n"
+                       f"{_texto_notas(dicas_dono) or '(nenhuma)'}\n" + (f"{receitas_txt}\n" if receitas_txt else ""))
         if focos_seguidos >= 1:
             aviso_marca += (f"ATENÇÃO: você já trocou de janela {focos_seguidos} vez(es) seguida(s) sem fazer nada nelas. Agora faça a próxima "
                             "ação ÚTIL na janela que está vendo (clicar, rolar, digitar, anotar); só troque de novo se ela for mesmo a errada.\n")
@@ -1040,6 +1103,7 @@ def _loop_objetivo(objetivo):
             f"Desses, JÁ TÊM JANELA ABERTA agora (use focar_janela, não abrir_programa): {', '.join(ja_abertos) or 'nenhum'}\n"
             f"SUAS ANOTAÇÕES (fatos lidos na tela em passos anteriores; continuam valendo):\n{_texto_notas(anotacoes) or '(nenhuma ainda)'}\n"
             f"RESTRIÇÕES DO DONO (ações negadas: não repita nem insista):\n{_texto_notas(restricoes) or '(nenhuma)'}\n"
+            f"{bloco_extra}"
             "Ações já feitas (a última é a mais recente):\n"
             + ("\n".join(historico[-10:]) or "(nenhuma ainda)")
             + "\n\nOlhe a captura atual e responda com a próxima ação."
@@ -1094,6 +1158,7 @@ def _loop_objetivo(objetivo):
                     resumo += " (não consegui conferir com o verificador)"
             if recusa is None:
                 _fim(True, resumo)
+                _aprender_receita(objetivo, resumo, historico, dicas_dono, ids_receitas)
                 return
             recusas_conclusao += 1
             print(f"[Objetivo] concluir recusado ({recusas_conclusao}/{OBJETIVO_MAX_RECUSAS_CONCLUSAO}): {recusa}")
@@ -1313,7 +1378,7 @@ def acao_iniciar_objetivo(objetivo):
         if _objetivo["ativo"]:
             return (f"⚠️ Já estou cumprindo um objetivo: **{_objetivo['texto']}**.\n"
                     f"Diga \"para o objetivo\" (ou aperte Ctrl+End) para cancelar.")
-        _objetivo.update(ativo=True, texto=objetivo)
+        _objetivo.update(ativo=True, texto=objetivo, dicas=[])
         _objetivo["parar"].clear()
 
     threading.Thread(target=_thread_objetivo, args=(objetivo,), daemon=True).start()
@@ -1321,10 +1386,30 @@ def acao_iniciar_objetivo(objetivo):
             f"Vou olhando a tela e agindo. Para cancelar: Ctrl+End ou \"para o objetivo\".")
 
 
+def acao_dica_objetivo(texto):
+    """O dono orienta o agente no meio do objetivo ("dica: o arquivo está na pasta X"). Entra no próximo passo."""
+    texto = re.sub(r"\s+", " ", texto or "").strip()[:300]
+    if len(texto) < 3:
+        return "⚠️ Me diz a dica (ex.: `dica: o arquivo está na pasta Downloads`)."
+    with _obj_lock:
+        if not _objetivo["ativo"]:
+            return "Não há nenhum objetivo em andamento para receber dica."
+        dicas = _objetivo.setdefault("dicas", [])
+        if texto.lower() not in (d.lower() for d in dicas):
+            dicas.append(texto)
+            del dicas[:-OBJETIVO_DICAS_MAX]
+    return f"💡 Anotei a dica: **{texto}**\nEla entra já no próximo passo."
+
+
 def acao_parar_objetivo():
     with _obj_lock:
         if not _objetivo["ativo"]:
-            return "Não há nenhum objetivo em andamento."
+            try:
+                from acoes import agenda_objetivos
+                cancelada = agenda_objetivos.cancelar_contagem()      # objetivo agendado que ainda está na contagem regressiva
+            except Exception:
+                cancelada = None
+            return cancelada or "Não há nenhum objetivo em andamento."
         _objetivo["parar"].set()
         texto = _objetivo["texto"]
     return f"🛑 Cancelando o objetivo: **{texto}**..."

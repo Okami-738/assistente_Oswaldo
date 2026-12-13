@@ -950,7 +950,10 @@ def _executar_ia_com_fallback(historico, texto, prompt_sistema, max_tokens=600, 
     resultado = None
     modelo_usado = None
 
-    for idx, chave, modelo in gemini_chaves.combinacoes(_CHAVES_GEMINI, modelos or MODELOS_GEMINI_ROTACAO):
+    combos = gemini_chaves.combinacoes(_CHAVES_GEMINI, modelos or MODELOS_GEMINI_ROTACAO)
+    for i, (idx, chave, modelo) in enumerate(combos):
+        if gemini_chaves.pular_por_pausa(modelo, combos[i + 1:]):
+            continue                     # esse modelo deu timeout há pouco: vai para o próximo modelo em vez de gastar outro timeout na outra chave dele
         try:
             resultado = _chamar_gemini(
                 modelo,
@@ -965,7 +968,7 @@ def _executar_ia_com_fallback(historico, texto, prompt_sistema, max_tokens=600, 
             )
             modelo_usado = (
                 f"Gemini ({modelo}, chave {idx + 1}, "
-                f"{gemini_chaves.uso(idx, modelo)}/{gemini_chaves.LIMITE_DIARIO})"
+                f"{gemini_chaves.uso(idx, modelo)}/{gemini_chaves.limite(modelo)})"
             )
             break
         except Exception as e:
@@ -976,6 +979,8 @@ def _executar_ia_com_fallback(historico, texto, prompt_sistema, max_tokens=600, 
                     gemini_chaves.marcar_esgotado(idx, modelo)   # acabou a cota do dia
                 else:
                     gemini_chaves.marcar_cooldown(idx, modelo)   # limite por minuto
+            elif isinstance(e, requests.exceptions.Timeout):
+                gemini_chaves.pausar_modelo(modelo)          # servidor do modelo lento: tira ele do rodízio por uns minutos
             elif status in (500, 502, 503, 504):
                 gemini_chaves.marcar_cooldown(idx, modelo, 15)
             if not silencioso:
@@ -997,7 +1002,10 @@ def _executar_ia_com_fallback(historico, texto, prompt_sistema, max_tokens=600, 
 def descrever_imagem_gemini(imagem_jpeg, prompt, max_tokens=2048, prompt_sistema=None, modelos=None,
                             timeout=35, thinking=None, json_resposta=False, media_resolution=None):
     """Tenta o rodízio de chaves/modelos do Gemini com imagem. Devolve (texto, modelo) ou (None, None)."""
-    for idx, chave, modelo in gemini_chaves.combinacoes(_CHAVES_GEMINI, modelos or MODELOS_GEMINI_ROTACAO):
+    combos = gemini_chaves.combinacoes(_CHAVES_GEMINI, modelos or MODELOS_GEMINI_ROTACAO)
+    for i, (idx, chave, modelo) in enumerate(combos):
+        if gemini_chaves.pular_por_pausa(modelo, combos[i + 1:]):
+            continue                     # esse modelo deu timeout há pouco: vai para o próximo modelo em vez de gastar outro timeout na outra chave dele
         try:
             r = _chamar_gemini(
                 modelo, [], prompt,
@@ -1027,7 +1035,9 @@ Tarefa — Analisar e descrever a imagem:
                     gemini_chaves.marcar_esgotado(idx, modelo)
                 else:
                     gemini_chaves.marcar_cooldown(idx, modelo)
-            elif status in (500, 502, 503, 504) or isinstance(e, requests.exceptions.Timeout):
+            elif isinstance(e, requests.exceptions.Timeout):
+                gemini_chaves.pausar_modelo(modelo)          # servidor do modelo lento: tira ele do rodízio por uns minutos
+            elif status in (500, 502, 503, 504):
                 # sobrecarga momentânea: descansa só esta chave por poucos segundos e segue para a próxima chave
                 gemini_chaves.marcar_cooldown(idx, modelo, 6)
             corpo = (resp.text or "")[:200].replace("\n", " ") if resp is not None else ""
@@ -1279,17 +1289,70 @@ _ATALHO_PARAR_OBJETIVO = re.compile(
 )
 
 
+# Durante um objetivo: "dica: o arquivo está na pasta X" orienta o agente sem cancelar nada. Só vale com objetivo rodando.
+_ATALHO_DICA = re.compile(
+    r"^\s*(?:(?:os[wv]aldo|osw)\b[\s,.:;-]*)?dicas?\b(?:\s+(?:pro|para\s+o|pra)\s+objetivo)?[\s,.:;-]*(?P<texto>\S.{2,})$",
+    re.IGNORECASE | re.DOTALL,
+)
+# "agende objetivo todo dia às 22h: <o que fazer>", "objetivos agendados", "cancela agendado 3"
+_ATALHO_AGENDAR = re.compile(
+    r"^\s*(?:(?:os[wv]aldo|osw)\b[\s,.:;-]*)?(?:agend\w+|program\w+)\s+(?:(?:um|o|esse|este)\s+)?objetivo\b[\s,.:;-]*(?P<resto>\S.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_ATALHO_LISTAR_AGENDADOS = re.compile(
+    r"^\s*(?:(?:os[wv]aldo|osw)\b[\s,.:;-]*)?(?:(?:quais|lista\w*|mostra\w*|ver)\s+(?:(?:os|meus)\s+)?)?"
+    r"(?:objetivos?\s+agendad\w+|agendamentos?(?:\s+de\s+objetivos?)?)\s*[?.!]*\s*$",
+    re.IGNORECASE,
+)
+_ATALHO_REMOVER_AGENDADO = re.compile(
+    r"^\s*(?:(?:os[wv]aldo|osw)\b[\s,.:;-]*)?(?:cancel\w+|remov\w+|apag\w+|delet\w+|exclu\w+|tira\w*)\s+(?:o\s+)?(?:objetivo\s+)?"
+    r"agendad\w*\s*(?:#|n[úu]mero\s+|n[ºo°]\s*)?(?P<id>\d+)\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+# receitas aprendidas pelo objetivo (exige "do objetivo" para não confundir com receita de comida)
+_ATALHO_RECEITAS = re.compile(
+    r"^\s*(?:(?:os[wv]aldo|osw)\b[\s,.:;-]*)?(?:(?:quais|lista\w*|mostra\w*|ver)\s+(?:(?:as|minhas)\s+)?)?"
+    r"receitas\s+(?:do|de)\s+objetivos?\s*[?.!]*\s*$",
+    re.IGNORECASE,
+)
+_ATALHO_ESQUECER_RECEITA = re.compile(
+    r"^\s*(?:(?:os[wv]aldo|osw)\b[\s,.:;-]*)?(?:esquece\w*|apag\w+|remov\w+|delet\w+|exclu\w+)\s+(?:a\s+)?receita\s+"
+    r"(?:do\s+objetivo\s+)?(?:#|n[úu]mero\s+|n[ºo°]\s*)?(?P<id>\d+)\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+
+
 def _atalho_objetivo(texto, user_id):
     if user_id != MEU_USUARIO_ID:
         return None
-    from acoes.monitor import acao_iniciar_objetivo, acao_parar_objetivo, objetivo_em_andamento
+    from acoes.monitor import acao_dica_objetivo, acao_iniciar_objetivo, acao_parar_objetivo, objetivo_em_andamento
+    from acoes import agenda_objetivos, receitas
+
+    m = _ATALHO_REMOVER_AGENDADO.match(texto)
+    if m:
+        return agenda_objetivos.remover(int(m.group("id")))
+    if _ATALHO_LISTAR_AGENDADOS.match(texto):
+        return agenda_objetivos.listar_texto()
+    m = _ATALHO_AGENDAR.match(texto)
+    if m:
+        return agenda_objetivos.agendar_de_texto(m.group("resto"))
+    m = _ATALHO_ESQUECER_RECEITA.match(texto)
+    if m:
+        return receitas.esquecer(int(m.group("id")))
+    if _ATALHO_RECEITAS.match(texto):
+        return receitas.listar_texto()
 
     m = _ATALHO_PARAR_OBJETIVO.match(texto)
     if m:
-        # "para tudo" só vale se houver objetivo rodando; "para o objetivo" sempre responde
-        if m.group("explicito") or objetivo_em_andamento():
+        # "para tudo" só vale se houver objetivo rodando (ou um agendado em contagem); "para o objetivo" sempre responde
+        if m.group("explicito") or objetivo_em_andamento() or agenda_objetivos.contagem_pendente():
             return acao_parar_objetivo()
         return None
+
+    if objetivo_em_andamento():
+        m = _ATALHO_DICA.match(texto)
+        if m:
+            return acao_dica_objetivo(m.group("texto"))
 
     m = _ATALHO_OBJETIVO.match(texto)
     if m:
