@@ -54,15 +54,142 @@ def enviar_print_webhook(url_webhook, tela=None):
         print(f"[ERRO Print Voz]: {e}")
 
 
-async def enviar_print_usuario(user_id, tela=None, canal_feedback=None):
+def _recortar_por_descricao(png, descricao):
+    """PNG só com a parte descrita, ou None se a IA não encontrar."""
+    from PIL import Image
+    from acoes.cerebro import descrever_imagem_gemini
+
+    img = Image.open(io.BytesIO(png)).convert("RGB")
+    prompt = (
+        f"Parte da tela que o usuário quer recortar: {descricao}\n\n"
+        'Responda SOMENTE com JSON, sem markdown: {"box_2d": [ymin, xmin, ymax, xmax]}\n'
+        "Coordenadas de 0 a 1000. A caixa deve cobrir a parte inteira. "
+        'Se ela não estiver visível, responda {"box_2d": null}.'
+    )
+    texto, modelo = descrever_imagem_gemini(
+        _para_jpeg(img, largura_max=1600), prompt, max_tokens=600,
+        prompt_sistema="Você localiza regiões em capturas de tela. Nunca invente o que não está visível.",
+        modelos=["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
+    )
+    if not texto:
+        raise RuntimeError("o Gemini está indisponível")
+    try:
+        y0, x0, y1, x1 = [max(0.0, min(1000.0, float(v))) for v in _extrair_json(texto)["box_2d"]]
+    except (KeyError, TypeError, ValueError):
+        return None
+
+    W, H = img.size
+    folga = 8   # pixels, para não cortar a borda
+    caixa = (max(0, int(x0 * W / 1000) - folga), max(0, int(y0 * H / 1000) - folga),
+             min(W, int(x1 * W / 1000) + folga), min(H, int(y1 * H / 1000) + folga))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    saida = io.BytesIO()
+    img.crop(caixa).save(saida, format="PNG")
+    print(f"[Recorte] '{descricao}' via {modelo}")
+    return saida.getvalue()
+
+
+def copiar_texto_clipboard(texto):
+    """Coloca texto (UTF-8, com acentos) na área de transferência do Windows."""
+    import base64
+    b64 = base64.b64encode(texto.encode("utf-8")).decode()
+    subprocess.run(
+        ["powershell", "-NoProfile", "-Command",
+         f"Set-Clipboard -Value ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')))"],
+        creationflags=0x08000000, check=True, timeout=15,
+    )
+
+
+def acao_copiar_da_tela(o_que, janela=None, tela=None):
+    """Lê o que está escrito na tela (ou numa janela) e copia só a parte pedida para o clipboard."""
+    from PIL import Image
+    from acoes.cerebro import descrever_imagem_gemini
+
+    o_que = (o_que or "").strip()
+    if not o_que:
+        return "⚠️ Diz o que eu devo copiar (ex.: 'o código de erro')."
+    try:
+        imagens = _capturar_para_print(tela, janela)
+    except Exception as e:
+        return f"⚠️ Não copiei: {e}."
+
+    prompt = (
+        f"Texto que o usuário quer copiar: {o_que}\n\n"
+        "Copie EXATAMENTE como está escrito na imagem (mesmas letras, números, símbolos, maiúsculas e "
+        "quebras de linha), sem corrigir, traduzir ou resumir. Copie só a parte pedida, sem explicação, "
+        "sem aspas e sem markdown. Se essa parte não estiver visível na imagem, responda apenas: NAO_ENCONTRADO"
+    )
+    sistema = "Você faz OCR em capturas de tela de um PC Windows. Nunca invente texto que não está visível."
+    ia_falhou = False
+    for _, png in imagens[:2]:
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        texto, modelo = descrever_imagem_gemini(
+            _para_jpeg(img, largura_max=2000), prompt, max_tokens=2000, prompt_sistema=sistema,
+            modelos=["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
+        )
+        if not texto:
+            ia_falhou = True
+            continue
+        texto = texto.strip()
+        if texto.startswith("```"):
+            texto = texto.strip("`").split("\n", 1)[-1].strip()
+        if not texto or "NAO_ENCONTRADO" in texto.upper():
+            continue
+        texto = texto[:8000]
+        try:
+            copiar_texto_clipboard(texto)
+        except Exception as e:
+            return f"⚠️ Li o texto, mas não consegui copiar: `{e}`"
+        print(f"[Copiar da tela] '{o_que}' via {modelo} ({len(texto)} caracteres)")
+        previa = texto if len(texto) <= 300 else texto[:300] + "…"
+        return f"📋 Copiei ({len(texto)} caracteres):\n```\n{previa.replace('```', chr(96) * 2)}\n```"
+    if ia_falhou:
+        return "⚠️ Não consegui ler a tela agora (Gemini indisponível)."
+    return f"🤔 Não encontrei “{o_que}” na tela."
+
+
+def _capturar_para_print(tela=None, janela=None, recorte=None):
+    """Lista [(nome, png)]: telas inteiras, uma janela específica e/ou só um recorte.
+    Levanta erro em vez de mandar a tela inteira quando não acha o que foi pedido."""
+    if janela:
+        from acoes.sistema import achar_janelas
+        achadas = achar_janelas(janela)
+        if not achadas:
+            raise RuntimeError(f"não achei nenhuma janela com “{janela}”")
+        png = capturar_janela_hwnd(achadas[0]["hwnd"])
+        if png is None:
+            raise RuntimeError(f"a janela “{achadas[0]['titulo'][:60]}” está minimizada")
+        imagens = [("janela.png", png)]
+    else:
+        imagens = acao_capturar_telas(tela=tela)
+
+    if not recorte:
+        return imagens
+    for _, png in imagens:          # sem tela definida, procura em uma de cada vez
+        cortada = _recortar_por_descricao(png, recorte)
+        if cortada:
+            return [("recorte.png", cortada)]
+    raise RuntimeError(f"não encontrei “{recorte}” na tela")
+
+
+async def enviar_print_usuario(user_id, tela=None, canal_feedback=None, janela=None, recorte=None):
     import discord
 
     try:
-        if user_id != MEU_USUARIO_ID and tela is None:
+        if user_id != MEU_USUARIO_ID and tela is None and not janela:
             tela = 1
 
         usuario = await estado.BOT_CLIENT.fetch_user(user_id)
-        imagens = acao_capturar_telas(tela=tela)
+        try:
+            imagens = await asyncio.to_thread(_capturar_para_print, tela, janela, recorte)
+        except Exception as e:
+            aviso = f"⚠️ Não mandei o print: {e}."
+            if canal_feedback:
+                await canal_feedback.send(aviso)
+            else:
+                enviar_pv(aviso)
+            return
         estado.guardar_resultado("tirar_print", "imagens", imagens)
         arquivos = [
             discord.File(fp=io.BytesIO(dados), filename=nome)

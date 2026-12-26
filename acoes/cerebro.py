@@ -318,13 +318,21 @@ DECLARACOES_APENAS_DONO = [
     },
     {
         "name": "tirar_print",
-        "description": "Captura um print da(s) tela(s) do PC e envia na DM do dono ou de um contato especificado.",
+        "description": "Captura um print e envia na DM do dono ou de um contato. Pode ser a(s) tela(s) inteira(s), só a janela de um programa ou só uma parte descrita.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "tela": {
                     "type": "INTEGER",
                     "description": "Número do monitor (1 ou 2). Omita se quiser todas as telas.",
+                },
+                "janela": {
+                    "type": "STRING",
+                    "description": "Nome do programa ou título para printar só essa janela (ex.: 'discord'). Omita para a tela inteira.",
+                },
+                "recorte": {
+                    "type": "STRING",
+                    "description": "Parte específica a recortar, quando pedirem só um pedaço (ex.: 'o placar', 'a mensagem de erro'). Omita para não cortar.",
                 },
                 "para_contato": {
                     "type": "STRING",
@@ -335,7 +343,7 @@ DECLARACOES_APENAS_DONO = [
     },
     {
         "name": "enviar_area_transferencia",
-        "description": "Lê o que está copiado na área de transferência (texto, imagem ou arquivo) e envia na DM do dono ou de um contato.",
+        "description": "Envia na DM do dono ou de um contato o que JÁ está copiado na área de transferência (texto, imagem ou arquivo). Não copia nada novo: se o dono pedir para copiar algo da tela, use copiar_da_tela.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -367,6 +375,30 @@ DECLARACOES_APENAS_DONO = [
         },
     },
     {
+        "name": "processar_clipboard",
+        "description": "Resume, corrige a ortografia ou explica o texto que está copiado na área de transferência. Ao corrigir, o texto corrigido volta para o clipboard. Para traduzir use traduzir_clipboard.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "acao": {"type": "STRING", "enum": ["resumir", "corrigir", "explicar"], "description": "O que fazer com o texto copiado."},
+            },
+            "required": ["acao"],
+        },
+    },
+    {
+        "name": "copiar_da_tela",
+        "description": "Lê o que está escrito na tela (ou numa janela) e copia para a área de transferência só a parte que o dono pediu (ex.: 'copia o código de erro', 'copia o título do vídeo', 'copia esse comentário'). Use sempre que ele pedir para copiar algo que está vendo ou selecionou, mesmo sem dizer 'tela'. A fala pode vir mal transcrita ('copiou', 'copie' = 'copia'). Não use para texto que já está no clipboard.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "o_que": {"type": "STRING", "description": "Qual texto copiar, como o dono descreveu (ex.: 'a mensagem de erro', 'o link do download')."},
+                "janela": {"type": "STRING", "description": "Nome do programa ou título da janela onde está o texto (ex.: 'chrome'). Omita para procurar na tela."},
+                "tela": {"type": "INTEGER", "description": "Número do monitor (1 ou 2). Omita para procurar em todas."},
+            },
+            "required": ["o_que"],
+        },
+    },
+    {
         "name": "assistir_youtube",
         "description": "Abre um link de vídeo do YouTube no navegador Opera na tela principal e coloca em tela cheia.",
         "parameters": {
@@ -393,7 +425,7 @@ DECLARACOES_APENAS_DONO = [
     },
     {
         "name": "copiar_oswaldo",
-        "description": "Compacta a pasta do código do Oswaldo em .zip e copia para a área de transferência do Windows.",
+        "description": "Compacta a pasta do código-fonte do Oswaldo em .zip e copia para a área de transferência. Use SOMENTE quando o dono pedir explicitamente o código, a pasta ou o projeto do Oswaldo (ex.: 'copia o código do Oswaldo', 'zipa a pasta do projeto'). 'Oswaldo' no começo da frase é só o nome que o chama: NUNCA use esta ferramenta para copiar título, texto, comentário ou qualquer coisa que esteja na tela ou no clipboard (para isso use copiar_da_tela).",
         "parameters": {
             "type": "OBJECT",
             "properties": {},
@@ -513,6 +545,7 @@ FERRAMENTAS_CONHECIDAS = [
     "assistir_youtube", "abrir_link", "copiar_oswaldo", "alterar_modo_energia",
     "desligar_pc", "cancelar_desligamento", "reiniciar_oswaldo", "controlar_luz",
     "olhar_tela", "monitorar_tela", "cancelar_monitoramento","onde_clicar","ler_log",
+    "processar_clipboard", "copiar_da_tela",
 ]
 
 
@@ -687,7 +720,11 @@ def _executar_ferramenta(nome_fn, args, user_id, nome_pessoa):
                 return erro
             tela = int(args["tela"]) if args.get("tela") is not None else None
             asyncio.run_coroutine_threadsafe(
-                enviar_print_usuario(destino_id, tela=tela),
+                enviar_print_usuario(
+                    destino_id, tela=tela,
+                    janela=str(args.get("janela") or "").strip() or None,
+                    recorte=str(args.get("recorte") or "").strip() or None,
+                ),
                 estado.BOT_LOOP,
             )
             return "🖥️ **Capturando e enviando o print...**"
@@ -743,6 +780,22 @@ def _executar_ferramenta(nome_fn, args, user_id, nome_pessoa):
 
         if nome_fn == "traduzir_clipboard":
             return acao_traduzir()
+
+        if nome_fn == "processar_clipboard":
+            from acoes.ia_utils import acao_processar_texto
+            return acao_processar_texto(args.get("acao"))
+
+        if nome_fn == "copiar_da_tela":
+            from acoes.captura import acao_copiar_da_tela
+            try:
+                tela = int(args["tela"]) if args.get("tela") is not None else None
+            except (TypeError, ValueError):
+                tela = None
+            return acao_copiar_da_tela(
+                str(args.get("o_que", "")).strip(),
+                janela=str(args.get("janela") or "").strip() or None,
+                tela=tela,
+            )
 
         if nome_fn == "assistir_youtube":
             url = str(args.get("url", "")).strip("<>").strip()
@@ -1169,7 +1222,9 @@ _PALAVRAS_ACAO = [
 
 _PEDIDO_DE_ACAO = re.compile(r"\b(?:" + "|".join(_PALAVRAS_ACAO) + r")", re.IGNORECASE)
 _PROMETEU_ACAO = re.compile(
-    r"\b(luz|l[aâ]mpada|acend\w*|apag\w*|lig[aeo]\w*|vou|vô|deixa eu|já|to|tô|estou|pronto|feito|enviei|mandei|abri|fechei|toquei|tirei|coloquei|apagada)\b",
+    r"\b(luz|l[aâ]mpada|acend\w*|apag\w*|lig[aeo]\w*|vou|vô|deixa eu|já|to|tô|estou|pronto|feito|enviei|mandei|abri|fechei|toquei|tirei|coloquei|apagada|"
+    r"pront\w*|mudei|mudou|mudand\w*|alter\w*|troc\w*|ativ\w*|desativ\w*|deslig\w*|liguei|inici\w*|reinici\w*|"
+    r"paus\w*|execut\w*|fiz|deixei|configur\w*|ajust\w*)\b",
     re.IGNORECASE,
 )
 _PEDE_INFO_ATUAL = re.compile(
@@ -1228,6 +1283,15 @@ def _eh_relato(texto):
         and not _PEDIDO_EXPLICITO.search(texto)
         and not _IMPERATIVO_INICIAL.search(texto)
     )
+
+
+_SEPARADOR_PASSOS = re.compile(r"\s+(?:e\s+(?:depois|então|aí)|e|depois|então|aí|em seguida)\s+|[,;]\s*", re.IGNORECASE)
+
+
+def _passos_pedidos(texto):
+    """Quantos passos de ação o pedido parece ter ('copia X e manda pro Y' = 2)."""
+    partes = _SEPARADOR_PASSOS.split(texto or "")
+    return sum(1 for p in partes if _PEDIDO_DE_ACAO.search(p))
 
 
 def _ferramentas_com_escape(ferramentas):
@@ -1456,6 +1520,7 @@ def responder_ia(texto, sessao="principal", user_id=MEU_USUARIO_ID, nome_pessoa=
         MAX_PASSOS = 3
         contexto = ""
         saidas_acao = []
+        ja_feitas = set()      # (ferramenta, argumentos) já executados neste pedido
         resposta_texto = None
         passo = 0
 
@@ -1502,9 +1567,39 @@ def responder_ia(texto, sessao="principal", user_id=MEU_USUARIO_ID, nome_pessoa=
                         leu_sistema = True
                     else:
                         saidas_acao.append(saida)
+                        ja_feitas.add((nome_fn, json.dumps(chamada["args"], sort_keys=True, default=str)))
                         contexto += f"\n\n[Ação '{nome_fn}' já executada: {saida}]"
 
             if not (buscou_web or leu_sistema):
+                # Pedido com vários passos ("copia X e manda pro Y"): o modelo costuma chamar só o primeiro.
+                # Depois de uma ação, pergunta se falta algum passo e executa o próximo.
+                if (
+                    saidas_acao
+                    and passo < MAX_PASSOS
+                    and _passos_pedidos(texto) > len(saidas_acao)
+                    and not _eh_relato(texto)
+                ):
+                    print(f"[IA] Pedido parece ter {_passos_pedidos(texto)} passos e só {len(saidas_acao)} foi executado; verificando o próximo")
+                    r2, m2 = _executar_ia_com_fallback(
+                        historico,
+                        texto + contexto + (
+                            "\n\nO pedido pode ter mais de um passo (ex.: 'copia X e manda para Y'). Se ainda falta algum "
+                            "passo, chame AGORA a ferramenta do passo que falta, sem repetir as ações já executadas acima. "
+                            "Se tudo já foi feito, chame `nenhuma_acao`."
+                        ),
+                        prompt_sistema=prompt_sistema,
+                        tools=_ferramentas_com_escape(ferramentas),
+                        forcar_ferramenta=True,
+                    )
+                    if r2 is not None and r2["tipo"] == "tools":
+                        novas = [
+                            c for c in r2["chamadas"]
+                            if c["nome"] != "nenhuma_acao"
+                            and (c["nome"], json.dumps(c["args"], sort_keys=True, default=str)) not in ja_feitas
+                        ]
+                        if novas:
+                            resultado, modelo_usado = {"tipo": "tools", "chamadas": novas}, m2
+                            continue
                 break
 
             instrucoes = []

@@ -8,6 +8,9 @@ lock_historico = threading.Lock()
 lock_arquivo = threading.Lock()
 
 BOT_CLIENT = None
+PAINEL = None             # função que mostra uma mensagem no painel
+PAINEL_ANDAMENTO = None   # função que atualiza a linha de andamento
+DISCORD_ATIVO = True
 BOT_LOOP = None
 MEU_USER_CACHE = None
 CAMERA_ATIVA = True

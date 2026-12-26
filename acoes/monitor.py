@@ -243,6 +243,7 @@ def _loop_monitor(mid):
     falhas_ia = 0
     falhas_captura = 0
     primeira = True
+    msg_andamento = None       # mensagem da DM que vai sendo editada com a porcentagem
 
     try:
         while True:
@@ -300,6 +301,9 @@ def _loop_monitor(mid):
                 print(f"[Monitor #{mid}] {status} {prog if prog is not None else '?'}% via {origem} | {motivo}")
 
             if status == "CONCLUIDO":
+                if msg_andamento is not None:
+                    from discord_bot import atualizar_pv
+                    atualizar_pv(msg_andamento, f"👀 **{objetivo}**: **100%** ✅")
                 _avisar(f"✅ **Terminou:** {objetivo}\n{motivo}".strip())
                 return
             if status == "ERRO":
@@ -342,7 +346,8 @@ def _loop_monitor(mid):
                 continue
 
             pct = f" **{prog}%**" if prog is not None else ""
-            _avisar(f"👀 Acompanhando **{objetivo}**:{pct} {motivo}", bips=0)
+            from discord_bot import atualizar_pv
+            msg_andamento = atualizar_pv(msg_andamento, f"👀 Acompanhando **{objetivo}**:{pct} {motivo}")
             espera = m["intervalo"]
             if prog is not None:
                 agora = time.time()

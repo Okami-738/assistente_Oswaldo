@@ -51,6 +51,12 @@ async def _enviar_pv_async(mensagem):
 
 
 def enviar_pv(mensagem, aguardar=False):
+    if estado.PAINEL:
+        estado.PAINEL(mensagem)
+    if not estado.DISCORD_ATIVO:
+        _ler_em_voz_alta(mensagem)
+        return
+
     for _ in range(20):
         if estado.BOT_LOOP and estado.BOT_CLIENT and estado.BOT_CLIENT.is_ready():
             break
@@ -63,6 +69,39 @@ def enviar_pv(mensagem, aguardar=False):
                 futuro.result(timeout=4)
             except Exception:
                 pass
+
+
+async def _editar_pv_async(msg, texto):
+    import discord
+    try:
+        await msg.edit(content=texto)
+    except discord.NotFound:          # a mensagem foi apagada: manda outra
+        return await msg.channel.send(texto)
+    except Exception as e:
+        print(f"[ERRO PV editar]: {e}")
+    return msg
+
+
+def atualizar_pv(msg, texto):
+    """Mensagem de andamento na DM: envia na primeira vez (msg=None) e depois só edita.
+    Devolve a mensagem para a próxima chamada. Não lê em voz alta."""
+    if estado.PAINEL_ANDAMENTO:
+        estado.PAINEL_ANDAMENTO(texto)
+    if not (estado.BOT_LOOP and estado.BOT_CLIENT and estado.BOT_CLIENT.is_ready()):
+        return msg
+
+    async def _fazer():
+        if msg is not None:
+            return await _editar_pv_async(msg, texto)
+        if estado.MEU_USER_CACHE is None:
+            estado.MEU_USER_CACHE = await estado.BOT_CLIENT.fetch_user(MEU_USUARIO_ID)
+        return await estado.MEU_USER_CACHE.send(texto)
+
+    try:
+        return asyncio.run_coroutine_threadsafe(_fazer(), estado.BOT_LOOP).result(timeout=10)
+    except Exception as e:
+        print(f"[ERRO PV andamento]: {e}")
+        return msg
 
 
 def obter_origem_canal(canal):
@@ -277,11 +316,13 @@ def iniciar_bot_discord():
         enviar_print_usuario,
         processar_comando_camera,
         acao_copiar_oswaldo,
+        acao_copiar_da_tela,
     )
     from acoes.ia_utils import (
         obter_previsao,
         processar_comando_situacao,
         acao_traduzir,
+        acao_processar_texto,
     )
     from acoes.midia import (
         acao_tocar_spotify,
@@ -705,6 +746,11 @@ def iniciar_bot_discord():
             except Exception as e:
                 await message.channel.send(f"⚠️ Erro ao capturar tela: `{e}`")
 
+        elif comando.startswith(("!print janela ", "!print corta ")):
+            _, tipo, alvo = comando.split(" ", 2)
+            chave = "janela" if tipo == "janela" else "recorte"
+            await enviar_print_usuario(MEU_USUARIO_ID, canal_feedback=message.channel, **{chave: alvo.strip()})
+
         elif comando.startswith("!print "):
             alvo = comando.replace("!print ", "", 1).strip()
             user_id = estado.CONTATOS.get(alvo) or (int(alvo) if alvo.isdigit() else None)
@@ -742,6 +788,17 @@ def iniciar_bot_discord():
             await message.channel.send(resposta)
         elif comando == "!copiar oswaldo":
             resposta = await asyncio.to_thread(acao_copiar_oswaldo)
+            await message.channel.send(resposta)
+
+        elif comando.startswith("!copiar "):
+            o_que = message.content.strip().split(maxsplit=1)[1]
+            resposta = await asyncio.to_thread(acao_copiar_da_tela, o_que)
+            await message.channel.send(resposta)
+
+        elif comando.split(" ", 1)[0] in ("!resumir", "!corrigir", "!explicar"):
+            partes = message.content.strip().split(maxsplit=1)
+            texto_alvo = partes[1] if len(partes) > 1 else None
+            resposta = await asyncio.to_thread(acao_processar_texto, partes[0][1:], texto_alvo)
             await message.channel.send(resposta)
 
     try:

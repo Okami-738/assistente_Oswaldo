@@ -10,6 +10,9 @@ import asyncio
 import numpy as np
 import sounddevice as sd
 import speech_recognition as sr
+import ctypes
+import queue
+import time
 
 from config import MEU_USUARIO_ID, PASTA_CONFIG, carregar_agenda
 import estado
@@ -43,6 +46,78 @@ def tocar_bip(frequencia=800, duracao=0.15):
     sd.play(onda, taxa)
     sd.wait()
 
+
+_fila_aviso = queue.Queue()
+_aviso_iniciado = False
+_aviso_lock = threading.Lock()
+
+
+def _loop_aviso():
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.withdraw()
+    root.overrideredirect(True)
+    root.attributes("-topmost", True)
+    root.attributes("-alpha", 0.93)
+    root.configure(bg="#1b1b1f")
+
+    quadro = tk.Frame(root, bg="#1b1b1f", padx=20, pady=10)
+    quadro.pack()
+    ponto = tk.Label(quadro, text="●", font=("Segoe UI", 14), fg="#ff4d4d", bg="#1b1b1f")
+    ponto.pack(side="left", padx=(0, 10))
+    rotulo = tk.Label(quadro, text="", font=("Segoe UI", 14, "bold"), fg="white", bg="#1b1b1f")
+    rotulo.pack(side="left")
+
+    user32 = ctypes.windll.user32
+    prazo = {"fim": 0}
+
+    def _mostrar(texto):
+        rotulo.config(text=texto)
+        root.update_idletasks()
+        x = (root.winfo_screenwidth() - root.winfo_reqwidth()) // 2
+        root.geometry(f"+{x}+30")
+        root.deiconify()
+        root.update()
+        hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+        # TOOLWINDOW | NOACTIVATE (não rouba foco) | TRANSPARENT (clique atravessa)
+        estilo = user32.GetWindowLongW(hwnd, -20)
+        user32.SetWindowLongW(hwnd, -20, estilo | 0x80 | 0x08000000 | 0x20)
+        # HWND_TOPMOST, sem mover, sem redimensionar, sem ativar
+        user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
+
+    def _poll():
+        try:
+            while True:
+                cmd, texto = _fila_aviso.get_nowait()
+                if cmd == "mostrar":
+                    _mostrar(texto)
+                    prazo["fim"] = time.time() + 25   # segurança: some sozinho
+                else:
+                    root.withdraw()
+                    prazo["fim"] = 0
+        except queue.Empty:
+            pass
+        if prazo["fim"] and time.time() > prazo["fim"]:
+            root.withdraw()
+            prazo["fim"] = 0
+        root.after(50, _poll)
+
+    root.after(50, _poll)
+    root.mainloop()
+
+
+def mostrar_aviso(texto="Ouvindo..."):
+    global _aviso_iniciado
+    with _aviso_lock:
+        if not _aviso_iniciado:
+            threading.Thread(target=_loop_aviso, daemon=True).start()
+            _aviso_iniciado = True
+    _fila_aviso.put(("mostrar", texto))
+
+
+def esconder_aviso():
+    _fila_aviso.put(("esconder", ""))
 
 def avaliar_matematica_segura(expr):
     operadores = {
@@ -409,9 +484,13 @@ def ouvir_e_processar():
     taxa_amostragem = 16000
 
     try:
+        mostrar_aviso("Ouvindo...")
         tocar_bip(880, 0.15)
         print("[2] Ouvindo...")
-        gravacao = gravar_ate_silencio(taxa_amostragem=taxa_amostragem)
+        try:
+            gravacao = gravar_ate_silencio(taxa_amostragem=taxa_amostragem)
+        finally:
+            esconder_aviso()
 
         if gravacao is None:
             tocar_bip(300, 0.25)
